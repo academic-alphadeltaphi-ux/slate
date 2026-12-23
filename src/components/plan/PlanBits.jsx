@@ -3,6 +3,7 @@ import { api } from '../../api.js'
 import { THIS as ED } from '../../edition.js'
 import { Icon } from '../Icons.jsx'
 import { daysTo, relDay, shortIso, weekdayOf, flipTask, findPlanBlock, coverageLine } from '../../plan.js'
+import { torontoToday, torontoHM, fmtToronto } from '../../toronto.js'
 import '../../styles/plan.css'
 
 // The pieces Home, What's next and the course screen share (SPEC §20.3): one copy of Hub/_plan.json per tab (usePlan),
@@ -47,12 +48,14 @@ export function usePlan({ refresh = false } = {}) {
 }
 
 // ---- helpers --------------------------------------------------------------------------------------------------------
-export const todayIso = () => new Date().toLocaleDateString('en-CA')
-export const nowHM = () => { const d = new Date(); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }
+// Today and now on Toronto's clock, the one the timetable, the deadlines and the day are drawn in — not the Mac's,
+// which may be anywhere (SPEC §20.76).
+export const todayIso = () => torontoToday()
+export const nowHM = () => torontoHM()
 export const courseColor = (plan, key) => plan?.meetings?.find(m => m.courseKey === key)?.color || plan?.tests?.find(t => t.courseKey === key)?.color || null
 // The next non-cancelled meeting of a course (or any course) whose end is still ahead.
 export const nextMeetingOf = (plan, key, today = todayIso(), now = nowHM()) => (plan?.meetings || []).find(m => (!key || m.courseKey === key) && !m.cancelled && `${m.date}T${m.announced?.end || m.end}` >= `${today}T${now}`) || null
-export const fmtStamp = iso => (iso ? new Date(iso).toLocaleString('en-CA', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '')
+export const fmtStamp = iso => (iso ? fmtToronto(iso, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '')
 const basename = p => String(p || '').split('/').pop().replace(/\.md$/, '')
 // Tick a task from the timeline: flip the `- [ ]` in the page's `## Before class` container through PUT /api/page with
 // the base hash, one retry on a stale hash. Returns true when the page changed. `to` (true|false) sets the box instead of

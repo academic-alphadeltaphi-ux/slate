@@ -3,7 +3,7 @@
 // frame, which is where the white border around the app icon came from. A transparent BrowserWindow has neither.
 const { app, BrowserWindow } = require('electron')
 const fs = require('node:fs')
-const [svg, out] = process.argv.slice(2).filter(a => !a.startsWith('-'))
+const [svg, out] = process.argv.slice(-2)   // the last two: on Linux --no-sandbox comes before the script (lib/platform.mjs electronCommand)
 app.disableHardwareAcceleration()
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ width: 1024, height: 1024, show: false, transparent: true, frame: false, backgroundColor: '#00000000', webPreferences: { offscreen: true } })

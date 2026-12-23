@@ -65,6 +65,18 @@ export function computeLayout(blocks, layout, sizes, canvasW, doc = false) {
   }
   placeChildren()
   const hasParent = it => it.el.parent && items.some(o => o.id === it.el.parent)
+  // `flowAfter: <id>` (SPEC §20.82): a file added with + on a document page flows right after the box or file that was
+  // at the top of the view, where every other file flows after all the text. Halfway to the next whole order, so a
+  // chain (several files, one after the other) stays in its gap; an anchor that is gone falls back to the end.
+  const byItem = new Map(items.map(it => [it.id, it]))
+  const orderOf = (it, seen = new Set()) => {
+    const a = it.el.flowAfter && byItem.get(it.el.flowAfter)
+    if (!a || seen.has(it.id)) return it.order
+    seen.add(it.id)
+    const o = orderOf(a, seen)
+    return o + (Math.floor(o) + 1 - o) / 2
+  }
+  for (const it of items) if (it.el.flowAfter) it.order = orderOf(it)
   let y = FLOW_TOP
   for (const it of [...items].sort((a, b) => a.order - b.order)) if (!pinned(it) && !hasParent(it)) {
     const h = size(it.id).h

@@ -14,6 +14,21 @@ import { execFile, execFileSync, spawnSync } from 'node:child_process'
 export const PLATFORM = process.env.SLATE_SIM_PLATFORM || process.platform
 export const WIN = PLATFORM === 'win32'
 export const REAL_WIN = process.platform === 'win32'
+// macOS: what the Mac-only steps need — Parakeet on mlx (Apple silicon), Apple Vision, Photos and Biome. The morning run
+// on the Linux server (SPEC §20.87) skips them; SLATE_SIM_PLATFORM=linux walks that road on a Mac.
+export const MAC = PLATFORM === 'darwin'
+// A step only a Mac can do, started anywhere else: one line, exit 0, before it reads or writes anything — so the run
+// says "skipped" under Health rather than a failure, and hwr never touches the ink sidecars, which are the Mac's.
+// `json`: the script's own --json, which then prints one { ok: true, skipped } line instead.
+// The words, also for a test suite that skips only its Mac part and goes on (SPEC §20.89): `skipped: <step> — <why>; …`.
+export const offMacNote = (step, why) => `${step} — ${why}; this machine is ${PLATFORM}, so the Mac does it`
+export function skipOffMac(step, why, { json = false } = {}) {
+  if (MAC) return
+  const note = offMacNote(step, why)
+  if (json) console.log(JSON.stringify({ ok: true, skipped: note, platform: PLATFORM }))
+  else console.log(`skipped: ${note}`)
+  process.exit(0)
+}
 export const HOME = os.homedir()
 // The Claude CLI's and uv's own folder, on both systems (claude.ai/install.ps1 puts claude.exe in %USERPROFILE%\.local\bin).
 export const LOCAL_BIN = path.join(HOME, '.local', 'bin')
@@ -21,6 +36,34 @@ export const LOCAL_BIN = path.join(HOME, '.local', 'bin')
 export const LOCAL_APP = WIN ? (process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local')) : path.join(HOME, 'Library', 'Application Support')
 export const ROAMING_APP = WIN ? (process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming')) : LOCAL_APP
 export const exe = name => (WIN ? `${name}.exe` : name)
+
+// The name a folder already holds for `name`, in whatever case, else `name` (SPEC §20.89). The Mac's disk ignores case: a
+// page built from a Quercus title found the page already there when only the case differed ("…drawing the self" →
+// "…Drawing the Self.md") and wrote into it, by luck. The server's disk does not ignore case, and would write a second
+// file beside the first that differs only in case — which the Mac's checkout of the notes cannot hold. Asking the folder
+// makes both machines land on the file that is there. `caseKey` is the comparison (NFC, lower case), close to APFS's.
+export const caseKey = s => String(s).normalize('NFC').toLowerCase()
+export async function onDiskName(dir, name) {
+  let names
+  try { names = await fs.promises.readdir(dir) } catch { return name }
+  if (names.includes(name)) return name
+  const k = caseKey(name)
+  return names.find(n => caseKey(n) === k) || name
+}
+
+// A real Electron window started from Node — the export's printer (scripts/print-pages.cjs), the study set's renderer
+// (scripts/study-set-render.cjs). Mechanics, so the platform this process runs on, not the simulated one. On Linux (the
+// server, SPEC §20.89) Electron needs a display, and its Chromium no sandbox for the reason scripts/lib/print-html.mjs
+// gives (SLATE_CHROME_SANDBOX=1 keeps it). A server has no display: the command is wrapped in `xvfb-run -a` unless DISPLAY
+// or WAYLAND_DISPLAY names one, and with no xvfb-run the error names the package. Elsewhere, the command as it was.
+export function electronCommand(bin, args, { env = process.env, platform = process.platform, has = p => fs.existsSync(p) } = {}) {
+  if (platform !== 'linux') return { cmd: bin, args }
+  const flags = env.SLATE_CHROME_SANDBOX === '1' ? [] : ['--no-sandbox']
+  if (env.DISPLAY || env.WAYLAND_DISPLAY) return { cmd: bin, args: [...flags, ...args] }
+  const xvfb = ['/usr/bin/xvfb-run', '/usr/local/bin/xvfb-run'].find(has)
+  if (!xvfb) throw new Error('Electron needs a display on Linux and this machine has none: install xvfb (sudo apt install xvfb), which slate then starts it under.')
+  return { cmd: xvfb, args: ['-a', bin, ...flags, ...args] }
+}
 
 // Windows may keep the Desktop and Documents inside OneDrive ("Known Folder Move"); ask the shell where they are rather
 // than guessing ~/Desktop. SLATE_DESKTOP_DIR / SLATE_DOCUMENTS_DIR override for a simulation.
@@ -132,7 +175,8 @@ export function machineInfo() {
   return { os: 'macos', node }
 }
 
-// A notification from the scheduled run: osascript on a Mac, a toast through PowerShell on Windows. Never fatal.
+// A notification from the scheduled run: osascript on a Mac, a toast through PowerShell on Windows, one log line anywhere
+// else (a Linux server has no desktop to show it on, SPEC §20.87). Never fatal.
 // Windows drops, without a word, a toast whose notifier id no Start-menu shortcut registers — and the title was passed as
 // that id. Windows PowerShell's own id is registered on every Windows 10/11 (its Start-menu shortcut carries it; the
 // BurntToast module uses it too), so the toast says "Windows PowerShell" under the title and is shown.
@@ -140,6 +184,7 @@ const PS_AUMID = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.
 export function notify(text, title) {
   try {
     if (WIN) execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; $t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); $x = $t.GetElementsByTagName('text'); $x.Item(0).AppendChild($t.CreateTextNode($env:SLATE_TITLE)) > $null; $x.Item(1).AppendChild($t.CreateTextNode($env:SLATE_TEXT)) > $null; [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($env:SLATE_AUMID).Show([Windows.UI.Notifications.ToastNotification]::new($t))"], { env: { ...process.env, SLATE_TITLE: String(title), SLATE_TEXT: String(text), SLATE_AUMID: PS_AUMID }, windowsHide: true }, () => { })
-    else execFile('osascript', ['-e', `display notification ${JSON.stringify(text)} with title ${JSON.stringify(title)}`], () => { })
+    else if (MAC) execFile('osascript', ['-e', `display notification ${JSON.stringify(text)} with title ${JSON.stringify(title)}`], () => { })
+    else console.log(`notify: skipped — no desktop notification on ${PLATFORM}: ${title}: ${text}`)
   } catch { }
 }

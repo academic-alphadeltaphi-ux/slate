@@ -181,7 +181,9 @@ export function withRowState(md, key, state = {}) {
 // solutions one button away. Matching is by name, because the name is all two uploads share: the course prefix and the
 // role words (`questions`, `and solutions`, `answers`, `answer key`) are stripped and what remains is the set.
 const COURSE_PREFIX = /^[a-z]{3}\s?\d{3}[a-z]?\d?\s+/i                       // 'ECO206 ', 'ECO 206 ', 'ECO206Y1 '
-export const SOLUTIONS_RE = /\b(?:solutions?|answers?|answer key|marking scheme)\b/i
+// A bare "Key" as the name's last word is the answer key too (Quercus's `ECO227Test1_2026_Key.pdf`, SPEC §20.91); a key word
+// anywhere else ("Key Concepts Week 3") is not.
+export const SOLUTIONS_RE = /\b(?:solutions?|answers?|answer key|marking scheme)\b|\bkeys?$/i
 // A method for the problems rather than problems: filed with them, drawn as a guide, never counted as a set.
 export const GUIDE_RE = /\b(?:problem[- ]solving (?:steps|guide|approach|process|strategies)|how to (?:solve|approach|attempt))\b/i
 const plainName = t => String(t || '').replace(/\.[a-z0-9]{1,5}$/i, '').replace(/_+/g, ' ').replace(/\s+/g, ' ').replace(/\s*\(\d{4}-\d{2}-\d{2}\)$/, '').trim()
@@ -189,7 +191,7 @@ export const docRole = title => (GUIDE_RE.test(plainName(title)) ? 'guide' : SOL
 // 'ECO206_Problem_Set_1_Questions_and_Solutions' → 'Problem Set 1'; 'ECO206_Tutorial_1_Questions' → 'Tutorial 1'.
 export function setName(title) {
   const s = plainName(title).replace(COURSE_PREFIX, '')
-    .replace(/\s*[-–—:]?\s*\(?\b(?:questions?\s*(?:and|&|\+)\s*)?(?:solutions?|answers?|answer key|marking scheme)\)?\s*$/i, '')
+    .replace(/\s*[-–—:]?\s*\(?\b(?:questions?\s*(?:and|&|\+)\s*)?(?:solutions?|answers?|answer key|marking scheme|keys?)\)?\s*$/i, '')
     .replace(/\s*[-–—:]?\s*\(?\bquestions?\)?\s*$/i, '')
     .trim()
   return s || plainName(title)
@@ -277,26 +279,57 @@ function expandList(list) {
   }
   return out
 }
+const PARAGRAPH_SPLIT = /\n\s*\n|\n(?=\s*[-*] )/
+// The problems one sentence lists, by CH, SECTION and BARE: [{ label, chapter, n }].
+function labelsIn(sentence) {
+  const out = []
+  let ch = 0
+  for (const m of sentence.matchAll(CH)) { for (const n of expandList(m[2])) { out.push({ label: `Ch ${m[1]} #${n}`, chapter: Number(m[1]), n }); ch++ } }
+  for (const m of sentence.matchAll(SECTION)) { for (const s of m[1].split(/\s*(?:,|and|&)\s*/i)) if (s.trim()) out.push({ label: `Ex ${s.trim()}`, chapter: Number(s.split('.')[0]), n: s.trim() }) }
+  if (!ch) {
+    const rest = sentence.replace(SECTION, ' ')   // "exercises 2.1" is a section, not problem 2
+    for (const m of rest.matchAll(BARE)) {
+      for (const n of expandList(m[1])) out.push(m[2] ? { label: `Ch ${m[2]} #${n}`, chapter: Number(m[2]), n } : { label: `Problem ${n}`, chapter: null, n })
+    }
+  }
+  return out
+}
 export function extractProblemRefs(text) {
   const refs = [], issues = [], seen = new Set()
   const push = r => { const k = keyOf(r.label); if (seen.has(k)) return; seen.add(k); refs.push(r) }
-  for (const paragraph of String(text || '').split(/\n\s*\n|\n(?=\s*[-*] )/)) {
+  for (const paragraph of String(text || '').split(PARAGRAPH_SPLIT)) {
     for (const raw of paragraph.split(SENTENCE_SPLIT)) {
       const sentence = raw.replace(/\s+/g, ' ').trim()
       if (!sentence || !SCAN.test(sentence)) continue
-      let found = 0, ch = 0
-      for (const m of sentence.matchAll(CH)) { for (const n of expandList(m[2])) { push({ label: `Ch ${m[1]} #${n}`, chapter: Number(m[1]), n, sentence, paragraph: paragraph.trim() }); found++; ch++ } }
-      for (const m of sentence.matchAll(SECTION)) { for (const s of m[1].split(/\s*(?:,|and|&)\s*/i)) if (s.trim()) { push({ label: `Ex ${s.trim()}`, chapter: Number(s.split('.')[0]), n: s.trim(), sentence, paragraph: paragraph.trim() }); found++ } }
-      if (!ch) {
-        const rest = sentence.replace(SECTION, ' ')   // "exercises 2.1" is a section, not problem 2
-        for (const m of rest.matchAll(BARE)) {
-          for (const n of expandList(m[1])) { push(m[2] ? { label: `Ch ${m[2]} #${n}`, chapter: Number(m[2]), n, sentence, paragraph: paragraph.trim() } : { label: `Problem ${n}`, chapter: null, n, sentence, paragraph: paragraph.trim() }); found++ }
-        }
-      }
-      if (!found && LEAD_IN.test(sentence)) issues.push({ sentence, paragraph: paragraph.trim(), reason: 'no problem numbers found' })
+      const found = labelsIn(sentence)
+      for (const r of found) push({ ...r, sentence, paragraph: paragraph.trim() })
+      if (!found.length && LEAD_IN.test(sentence)) issues.push({ sentence, paragraph: paragraph.trim(), reason: 'no problem numbers found' })
     }
   }
   return { refs, issues }
+}
+
+// ---- which class a problem is set for (SPEC §20.92) ---------------------------------------------------------------
+// classNamed(text) → 'lecture' | 'tutorial' | 'both' (it names the two) | null.
+const CLASS_WORDS = [['lecture', /\blectures?\b/i], ['tutorial', /\btutorials?\b/i]]
+export const classNamed = text => { const k = CLASS_WORDS.filter(([, re]) => re.test(String(text || ''))).map(([w]) => w); return k.length > 1 ? 'both' : k[0] || null }
+// classSetFor(text, label) → the class a text (an announcement's body) sets the row's problem for: what the sentence
+// listing it names, else that sentence's paragraph, the first mention that names one winning; null when the text never
+// lists the problem or names no class. Unlike extractProblemRefs, any sentence counts, not only one that talks about
+// problems: "Tutorial. More practice problems. Chapter 5 #3, 13, 14." lists Ch 5 #13 in a sentence of its own.
+export function classSetFor(text, label) {
+  const want = problemPlace(label); if (!want) return null
+  const key = keyOf(label)
+  const same = r => keyOf(r.label) === key || (want.chapter != null && r.chapter === want.chapter && String(r.n) === String(want.n))
+  for (const paragraph of String(text || '').split(PARAGRAPH_SPLIT)) {
+    for (const raw of paragraph.split(SENTENCE_SPLIT)) {
+      const sentence = raw.replace(/\s+/g, ' ').trim()
+      if (!sentence || !labelsIn(sentence).some(same)) continue
+      const c = classNamed(sentence) || classNamed(paragraph)
+      if (c) return c
+    }
+  }
+  return null
 }
 
 // webassignLabel(set) → `Fall-Ex1 · WebAssign`. Row labels never carry a date (SPEC §20.12: the cadence is

@@ -10,9 +10,20 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
 import { childPath } from './platform.mjs'
+import { torontoHM } from '../../src/toronto.js'
+import { unwrapped } from '../../src/today.js'
+import { hm, toMin } from '../../src/dayplan.js'
+import { daysTo } from '../../src/calendar.js'
+import { todayIso } from './terms.mjs'
+import { clockOn } from './his-zone.mjs'
 
-const pad = n => String(n).padStart(2, '0')
-export const nowHM = () => { const d = new Date(); return `${pad(d.getHours())}:${pad(d.getMinutes())}` }
+// "Now" on Toronto's clock, never the Mac's (SPEC §20.76): the day it is compared with is drawn in Toronto time — the
+// classes from terms.mjs, the deadlines, the 03:00 hard end, the blocks sent to Google with timeZone America/Toronto — so
+// a Mac abroad must not start a draft four hours into Toronto's morning.
+export const nowHM = () => torontoHM()
+// "Now" on his own clock, as an hour of a date's day: `--from now` (SPEC §20.138). It does not wrap: 24:40 on the day before, and 00:00
+// for a date that has not begun.
+export const hisNow = date => { const [h, m] = torontoHM().split(':').map(Number); return unwrapped(Math.max(0, daysTo(todayIso(), date) * 1440 + h * 60 + m + clockOn(date).shift)) }
 const CAL = ['list_events', 'create_event', 'update_event', 'delete_event'].map(t => `mcp__claude_ai_Google_Calendar__${t}`)
 
 // The claude binary: SLATE_CLAUDE_BIN (a test's fake), else the one on the PATH the app builds (~/.local/bin first).
@@ -59,7 +70,7 @@ function run({ repo, root, env, args, okWhen, label, extraEnv = {} }) {
 }
 export const summaryOf = j => (j ? { running: j.running, ok: j.ok, startedAt: j.startedAt, finishedAt: j.finishedAt, date: j.date, from: j.from || null, model: j.model, cost: j.cost, turns: j.turns, output: String(j.output || '').slice(-4000), note: j.note } : { running: false, ok: null })
 
-// startDayAgent({ repo, root, env, date, from, model, maxUsd, steer }) → the job. `from` (HH:MM) for today: draft from
+// startDayAgent({ repo, root, env, date, from, model, maxUsd, steer }) → the job. `from` (HH:MM, his clock) for today: draft from
 // then on. `steer` is one line for this run only — the 07:00 run's coordinator correcting a draft its critic found wrong
 // ("WebAssign 2 is due today and was not placed"). It reaches the brief as `runSteer` through the session's environment
 // (SLATE_DAY_STEER, read by `brain.mjs day brief`) and is written nowhere: not the day's request, not the student's note.
@@ -67,7 +78,8 @@ export const steerLine = v => String(v || '').replace(/\s+/g, ' ').trim().slice(
 export function startDayAgent({ repo, root, env, date, from = null, model = 'opus', maxUsd = 4, steer = null }) {
   const runSteer = steerLine(steer)
   const prompt = fs.readFileSync(path.join(repo, 'scripts', 'day-prompt.md'), 'utf8')
-  const note = `You are the day agent, started at ${nowHM()} for ${date}. Draft that one day and nothing else: run \`node scripts/brain.mjs day brief --date ${date}${from ? ` --from ${from}` : ''} --json\`, weigh it as the prompt says, and send the draft with \`node scripts/brain.mjs day set --date ${date}${from ? ` --from ${from}` : ''}\`. Then reply with the DONE line.${runSteer ? ' This run carries a correction from the morning run: the brief shows it as `runSteer`.' : ''}`
+  const c = clockOn(date), started = c.shift ? `${hm(toMin(nowHM()) + c.shift)} ${c.city} time, where the student is (${nowHM()} in Toronto),` : nowHM()
+  const note = `You are the day agent, started at ${started} for ${date}. Draft that one day and nothing else: run \`node scripts/brain.mjs day brief --date ${date}${from ? ` --from ${from}` : ''} --json\`, weigh it as the prompt says, and send the draft with \`node scripts/brain.mjs day set --date ${date}${from ? ` --from ${from}` : ''}\`. Then reply with the DONE line.${runSteer ? ' This run carries a correction from the morning run: the brief shows it as `runSteer`.' : ''}`
   const args = ['-p', prompt, '--model', model, '--max-turns', '40', '--max-budget-usd', String(maxUsd), '--output-format', 'stream-json', '--verbose', '--no-session-persistence',
     '--add-dir', root, '--allowedTools', 'Bash(node scripts/brain.mjs:*)', 'Bash(echo:*)', 'Read',
     '--disallowedTools', 'WebSearch', 'WebFetch', 'Write', 'Edit', 'Agent', 'Skill', 'NotebookEdit', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--append-system-prompt', note]

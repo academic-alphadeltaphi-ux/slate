@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api.js'
 import { Icon } from './Icons.jsx'
+import { fmtToronto } from '../toronto.js'
 import { sourceOf } from './SourceBanner.jsx'
 import { pairSets, setSays, summarizeBlocks, keyOf } from '../problems.js'
 import { setProblemRow } from '../tick.js'
@@ -15,7 +16,7 @@ import '../styles/pagehead.css'
 // button closes them. Without the shell's callbacks (the right pane's own header) the bar only names the set.
 // props: { page, onPrint, split, onOpenPair(left, right), onCloseRight() }
 const BUCKET_LABEL = { Lectures: 'Slides & handouts', Recordings: 'Recording', 'Study sheets': 'Study sheet', Problems: 'Problem set', Announcements: 'Announcement', General: 'Course info', Notes: 'Notes' }
-const fmt = ms => (ms ? new Date(ms).toLocaleDateString('en-CA', { month: 'short', day: 'numeric' }) : '')
+const fmt = ms => (ms ? fmtToronto(ms, { month: 'short', day: 'numeric' }) : '')
 
 // Where a page sits, read from its path: <Course>/<Term>/<Week>/<Bucket>/<Page>.
 export function placeOf(path) {

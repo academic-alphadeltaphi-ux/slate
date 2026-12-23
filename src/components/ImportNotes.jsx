@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api.js'
 import { Icon } from './Icons.jsx'
 import { termsOf, weeksOf, currentWeekOf, shortWeek, notesDir } from '../notes.js'
+import { torontoToday } from '../toronto.js'
 import '../styles/notes.css'
 
 // Notes you wrote somewhere else, brought in (SPEC §20.38). Add files does this for documents — a handout, a recording, a
@@ -14,7 +15,7 @@ const TEXT = /\.(md|markdown|txt|text)$/i
 const titleOf = (name, text) => (/^#\s+(.+)$/m.exec(text)?.[1] || name.replace(/\.[^.]+$/, '')).replace(/[\/\\:]/g, '-').replace(/\s+/g, ' ').trim().slice(0, 120) || 'Note'
 const kb = b => (b > 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1000))} KB`)
 
-export default function ImportNotes({ courses = [], today = new Date().toLocaleDateString('en-CA'), defaultCourse, onClose, onDone }) {
+export default function ImportNotes({ courses = [], today = torontoToday(), defaultCourse, onClose, onDone }) {
   const list = courses.filter(c => c.key)
   const [key, setKey] = useState(() => defaultCourse || list[0]?.key || null)
   const [term, setTerm] = useState(null)

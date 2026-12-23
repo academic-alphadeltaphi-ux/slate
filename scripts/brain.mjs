@@ -22,7 +22,9 @@ const USAGE = `node scripts/brain.mjs <command> [--root <notes root>] [--json]
   tasks [--course CODE] [--all]
   check [--course CODE] [--all]                   what code sees in each open task (link on disk, class, level against the date,
                                                   minutes against the words, duplicates) and documents without for: — flags to decide on
-  class <CODE> <YYYY-MM-DD> <Lecture|Tutorial|…> (--cancel "why" | --topic "what it is about" | --clear) --reason "…"
+  class <CODE> <YYYY-MM-DD> <Lecture|Tutorial|…> (--cancel "why" | --topic "what it is about" | --as <Kind> | --where "room" | --clear) --reason "…"
+                                                  one class on one date: cancelled, its topic, what kind of class it is that day
+                                                  (--as: a lecture in a tutorial's slot; its own kind takes that off) and its room
   review [list] [--course CODE]                   the topics he flagged for review, week by week, with his notes (SPEC §21.13)
   review set <CODE> <week n> [--topic "…"] [--note "…"]   flag a topic of that week (the same words change it; no topic: the week)
   review clear <CODE> <week n> [--topic "…"]      take one topic off, or every topic of the week
@@ -32,7 +34,11 @@ const USAGE = `node scripts/brain.mjs <command> [--root <notes root>] [--json]
   day brief [--date YYYY-MM-DD] [--from HH:MM] [--steer "…"]   everything the day is made of, as JSON: the hours, what the student put on it, every row
   day set [--date YYYY-MM-DD] [--from HH:MM]        stdin: { reason, steer?, blocks: [{ row, start, end, why }], waiting: [{ row, why }], picks: [row] } — a draft
   day show [--date YYYY-MM-DD]                      the day as it stands, each block draft or confirmed
+                                                    (every hour of the day commands is on the student's clock, wherever he is; the city is named)
   run start [--note "…"] | run done [--note "…"]
+  run settle                                      close the open run as interrupted if its session is gone or it is over 8 h
+                                                  old (SPEC §20.78; every write and status do it too; Slate's server every 15 min)
+  snapshot                                          rewrite ~/.slate-keepawake/snapshot.json, the run status the heartbeat reads
   log [--run last | <run id>] [--limit N]
   undo <decision id>
   settings --brain on|off | --model opus|sonnet|<model id> | --mode team|single
@@ -47,8 +53,12 @@ import { COURSES, todayIso, weeks } from './lib/terms.mjs'
 import { REVIEW_JSON, readReview, withReview } from './lib/review.mjs'
 import * as B from './lib/brain.mjs'
 import * as D from './lib/day.mjs'
+import { writeStatusSnapshot } from './lib/status-snapshot.mjs'
+import { findOwner } from './lib/run-owner.mjs'
+import { isTrialFlag } from '../src/review.js'
+import { meetingId } from '../src/calendar.js'
 
-const VALUE = ['--root', '--to', '--title', '--kind', '--for', '--reason', '--week', '--course', '--page', '--cancel', '--topic', '--run', '--limit', '--note', '--brain', '--model', '--mode', '--date', '--from', '--steer', '--topic']
+const VALUE = ['--root', '--to', '--title', '--kind', '--for', '--reason', '--week', '--course', '--page', '--cancel', '--topic', '--run', '--limit', '--note', '--brain', '--model', '--mode', '--date', '--from', '--steer', '--as', '--where']
 const BOOL = ['--json', '--dry-run', '--clear', '--all']
 guardFlags([...VALUE, ...BOOL], USAGE)
 
@@ -70,19 +80,36 @@ const stdinJson = async what => {
   const text = await new Promise((res, rej) => { let s = ''; process.stdin.setEncoding('utf8'); process.stdin.on('data', d => (s += d)); process.stdin.on('end', () => res(s)); process.stdin.on('error', rej) })
   try { return JSON.parse(text) } catch (e) { throw new Error(`${what} expects JSON on stdin: ${e.message}`) }
 }
-const where = t => (t.attach?.class ? `before the ${t.attach.class.kind.toLowerCase()} on ${t.attach.class.date}` : `in week ${t.attach?.week}`)
+// a task keeps its class under the timetable's kind; it is said as the kind Claude says the class is that day (SPEC §20.93)
+const where = (t, classes = null) => { const c = t.attach?.class; return c ? `before the ${(classes?.[meetingId(t.courseKey, c.date, c.kind)]?.as || c.kind).toLowerCase()} on ${c.date}` : `in week ${t.attach?.week}` }
+// A run whose session is gone, or open over 8 hours, is closed before anything reads it as running (SPEC §20.78). Read
+// first without the lock, so a quiet status costs no wait; written only when a run is closed. → the run closed, or null.
+const settle = async () => {
+  if (!B.runToSettle(await B.readBrain(ROOT))) return null
+  return B.withLock(ROOT, async () => {
+    const brain = await B.readBrain(ROOT), r = B.settleRun(brain)
+    if (r && !DRY) await B.writeBrain(ROOT, brain)
+    return r
+  })
+}
+const settledLine = r => `Closed ${r.id} (started ${r.startedAt}) as ${r.note.split(' · ').pop()}`
 
 const [cmd, sub, ...rest] = pos
 try {
   if (!cmd) fail(USAGE)
 
   if (cmd === 'status') {
+    const settled = await settle()
+    if (settled && !JSON_OUT) console.log(settledLine(settled))
     const settings = await B.readSettings(ROOT), brain = await B.readBrain(ROOT), waiting = await B.inboxItems(ROOT)
     const open = Object.values(brain.tasks).filter(t => !t.withdrawn), qs = Object.values(brain.questions).filter(q => !q.answered)
     const last = brain.runs[brain.runs.length - 1] || null
     const mode = B.brainMode(settings)
     say(`Claude is ${settings.brain ? '' : 'not '}the brain${settings.brain ? ` (${mode})` : ''} · ${waiting.length} waiting in the inbox · ${open.length} task(s) · ${qs.length} open question(s)${brain.current ? ` · run ${brain.current} in progress` : ''}${last ? ` · last run started ${last.startedAt}` : ''}`,
-      { brain: !!settings.brain, mode, inbox: waiting.length, tasks: open.length, questions: qs.length, current: brain.current, lastRun: last })
+      { brain: !!settings.brain, mode, inbox: waiting.length, tasks: open.length, questions: qs.length, current: brain.current, lastRun: last, ...(settled ? { settled: { id: settled.id, note: settled.note } } : {}) })
+  } else if (cmd === 'run' && sub === 'settle') {
+    const settled = await settle()
+    say(settled ? settledLine(settled) + (DRY ? '  (dry run, nothing written)' : '') : 'No run to close.', { settled: settled ? { id: settled.id, startedAt: settled.startedAt, endedAt: settled.endedAt, note: settled.note, decisions: settled.decisions } : null })
   } else if (cmd === 'inbox') {
     const items = await B.inboxItems(ROOT, { all: !!one('--all') })
     // the words to read before deciding: a PDF's cached text beside it, else the page itself
@@ -96,7 +123,7 @@ try {
     const brain = await B.readBrain(ROOT), ck = one('--course') ? B.courseKeyOf(one('--course')) : null
     if (one('--course') && !ck) fail(`course: one of ${Object.values(COURSES).map(c => c.code).join(', ')}`)
     const list = Object.values(brain.tasks).filter(t => (one('--all') || !t.withdrawn) && (!ck || t.courseKey === ck))
-    if (!JSON_OUT) for (const t of list) console.log(`${t.id}  ${code(t.courseKey)}  ${where(t)}${t.due ? ` · due ${t.due}${t.dueTime ? ' ' + t.dueTime : ''}` : ''} · ${t.level} · ${t.what}${t.withdrawn ? '  (withdrawn)' : ''}${t.done ? `  (done: ${t.done.reason})` : ''}`)
+    if (!JSON_OUT) for (const t of list) console.log(`${t.id}  ${code(t.courseKey)}  ${where(t, brain.classes)}${t.due ? ` · due ${t.due}${t.dueTime ? ' ' + t.dueTime : ''}` : ''} · ${t.level} · ${t.what}${t.withdrawn ? '  (withdrawn)' : ''}${t.done ? `  (done: ${t.done.reason})` : ''}`)
     say(`${list.length} task(s)`, { tasks: list })
   } else if (cmd === 'check') {
     // Read-only (SPEC §24.5): the course agents answer every flag, the critic checks they did. --all lists clean tasks too.
@@ -116,6 +143,11 @@ try {
     const { run: r, decisions } = run ? B.decisionsOf(brain, run) : { run: null, decisions: brain.decisions.slice(-limit) }
     if (!JSON_OUT) for (const d of decisions) console.log(`${d.id}  ${d.at}  ${d.type.padEnd(13)} ${d.summary}${d.reason ? ` — ${d.reason}` : ''}${d.undone ? '  (undone)' : ''}`)
     say(`${decisions.length} decision(s)${r ? ` in ${r.id}` : ''}`, { run: r, decisions })
+  } else if (cmd === 'snapshot') {
+    // Every save writes it; this is the one by hand — after an edit outside brain.mjs, or when Helper asks (§20.77).
+    const r = await writeStatusSnapshot(ROOT, await B.readBrain(ROOT))
+    if (!r.written) fail(`No snapshot: ${r.reason}`)
+    say(`Snapshot written to ${r.file} · ${r.snapshot.runs.length} run(s)${r.snapshot.current ? ` · run ${r.snapshot.current} in progress` : ''}`, { file: r.file, snapshot: r.snapshot })
   } else if (cmd === 'day' && sub === 'brief') {
     // Read-only, always JSON: it is what the day agent reads before drafting the day (SPEC §23).
     // `runSteer`: the one-run correction the day agent's runner put in SLATE_DAY_STEER (or --steer by hand) — never stored.
@@ -124,7 +156,7 @@ try {
   } else if (cmd === 'day' && sub === 'show') {
     // The day as the student sees it: every block with its state — the morning note and the email read these lines.
     const date = one('--date') || todayIso(), g = await D.gatherDay(ROOT, { date }), v = D.viewDay(g)
-    say([`${date} · ${D.statusLine(v)}${v.draft?.steer ? ` · ${v.draft.steer}` : ''}`, ...D.dayLines(v).map(l => '  ' + l)].join('\n'), { day: v })
+    say([`${date} · ${D.clockLine(v) ? `${D.clockLine(v)} · ` : ''}${D.statusLine(v)}${v.draft?.steer ? ` · ${v.draft.steer}` : ''}`, ...D.dayLines(v).map(l => '  ' + l)].join('\n'), { day: v })
   } else if (cmd === 'day' && sub !== 'set') {
     fail('day brief | day set | day show')
   } else if (cmd === 'review') {
@@ -136,8 +168,11 @@ try {
     if (!sub || sub === 'list') {
       const only = one('--course') ? keyOf(one('--course')) : null
       if (one('--course') && !only) fail(`review --course: ${one('--course')} is not one of ${Object.values(COURSES).map(c => c.code).join(', ')}`)
-      const rows = Object.entries(doc.courses).filter(([k]) => !only || k === only).flatMap(([k, f]) => Object.entries(f).flatMap(([n, x]) => x.topics.map(t => ({ course: code(k), courseKey: k, week: Number(n), label: x.week, topic: t.topic, note: t.note || null, at: t.at || null }))))
-      say(rows.length ? rows.map(r => `${r.course} · ${r.label} · ${r.topic || 'the whole week'}${r.note ? ` (${r.note})` : ''}`).join('\n') : 'Nothing is flagged for review.', { flags: rows })
+      const all = Object.entries(doc.courses).filter(([k]) => !only || k === only).flatMap(([k, f]) => Object.entries(f).flatMap(([n, x]) => x.topics.map(t => ({ course: code(k), courseKey: k, week: Number(n), label: x.week, topic: t.topic, note: t.note || null, at: t.at || null }))))
+      // trial flags ("test", "okk", a keyboard mash) are listed apart and never become a task (SPEC §20.78); they stay his to clear
+      const rows = all.filter(r => !isTrialFlag(r)), trials = all.filter(r => isTrialFlag(r))
+      const lineOf = r => `${r.course} · ${r.label} · ${r.topic || 'the whole week'}${r.note ? ` (${r.note})` : ''}`
+      say([rows.length ? rows.map(lineOf).join('\n') : 'Nothing is flagged for review.', ...(trials.length ? [`Trial flags, not topics — no task (clear them on the week screen): ${trials.map(lineOf).join('; ')}`] : [])].join('\n'), { flags: rows, trials })
     } else if (sub === 'set' || sub === 'clear') {
       const k = keyOf(rest[0]), n = Number(rest[1])
       if (!k) fail(`review ${sub} <CODE> <week n>: ${rest[0] || 'no course given'} is not one of ${Object.values(COURSES).map(c => c.code).join(', ')}`)
@@ -167,6 +202,8 @@ try {
   } else {
     await B.withLock(ROOT, async () => {
       const brain = await B.readBrain(ROOT)
+      // a dead or 8-hour-old run is closed before this decision is counted in it — not by `run done`, its own session's close
+      const settled = cmd === 'run' && sub === 'done' ? null : B.settleRun(brain)
       let line, out
       if (cmd === 'place') {
         if (!sub) fail('place <inbox id | page.md> --to <folder> --reason "…"')
@@ -196,11 +233,11 @@ try {
       } else if (cmd === 'task' && sub === 'add') {
         const added = await B.addTasks(ROOT, brain, await stdinJson('task add'))
         out = { tasks: added }
-        line = added.map(t => `Added ${t.id}  ${code(t.courseKey)} ${where(t)} · ${t.level} · ${t.what}`).join('\n')
+        line = added.map(t => `Added ${t.id}  ${code(t.courseKey)} ${where(t, brain.classes)} · ${t.level} · ${t.what}`).join('\n')
       } else if (cmd === 'task' && sub === 'edit') {
         if (!rest[0]) fail('task edit <task id>  (stdin: the fields to change)')
         out = await B.editTask(ROOT, brain, rest[0], await stdinJson('task edit'))
-        line = `Edited ${out.id}  ${code(out.courseKey)} ${where(out)} · ${out.level} · ${out.what}`
+        line = `Edited ${out.id}  ${code(out.courseKey)} ${where(out, brain.classes)} · ${out.level} · ${out.what}`
       } else if (cmd === 'task' && sub === 'withdraw') {
         if (!rest[0]) fail('task withdraw <task id> --reason "…"')
         out = B.withdrawTask(brain, rest[0], one('--reason'))
@@ -212,9 +249,9 @@ try {
       } else if (cmd === 'task') {
         fail('task add | task edit <id> | task withdraw <id> | task done <id>')
       } else if (cmd === 'class') {
-        if (!sub || rest.length < 2) fail('class <CODE> <YYYY-MM-DD> <Lecture|Tutorial|…> (--cancel "why" | --topic "…" | --clear) --reason "…"')
-        out = B.setClass(brain, { course: sub, date: rest[0], kind: rest[1], cancel: one('--cancel'), topic: one('--topic'), clear: !!one('--clear'), reason: one('--reason') })
-        line = `${out.key}: ${out.entry ? [out.entry.cancel && `cancelled (${out.entry.cancel})`, out.entry.topic && `topic: ${out.entry.topic}`].filter(Boolean).join(' · ') : 'cleared'}  (${out.decision})`
+        if (!sub || rest.length < 2) fail('class <CODE> <YYYY-MM-DD> <Lecture|Tutorial|…> (--cancel "why" | --topic "…" | --as <Kind> | --where "room" | --clear) --reason "…"')
+        out = B.setClass(brain, { course: sub, date: rest[0], kind: rest[1], cancel: one('--cancel'), topic: one('--topic'), as: one('--as'), where: one('--where'), clear: !!one('--clear'), reason: one('--reason') })
+        line = `${out.key}: ${out.entry ? [out.entry.as && `a ${out.entry.as.toLowerCase()} that day (the timetable's ${out.slot.toLowerCase()})`, out.entry.where && `in ${out.entry.where}`, out.entry.cancel && `cancelled (${out.entry.cancel})`, out.entry.topic && `topic: ${out.entry.topic}`].filter(Boolean).join(' · ') : 'cleared'}  (${out.decision})`
       } else if (cmd === 'ask') {
         if (!sub) fail('ask "<question>" [--course CODE] [--page page.md]')
         out = await B.ask(ROOT, brain, { text: [sub, ...rest].join(' '), course: one('--course'), page: one('--page') })
@@ -227,10 +264,10 @@ try {
         // A draft, never the day itself (SPEC §23): the student confirms it on the screen.
         const r = await D.proposeDay(ROOT, brain, await stdinJson('day set'), { date: one('--date') || undefined, from: one('--from') })
         const v = D.viewDay({ ...r.g, day: r.day }, r.day), mine = r.day.blocks.filter(b => b.by === 'claude')
-        line = [`Drafted ${r.day.date}${r.day.draft.from ? ` from ${r.day.draft.from}` : ''}: ${mine.length} block(s), ${mine.reduce((n, b) => n + b.end - b.start, 0)} min, ${r.day.draft.waiting.length} waiting${r.day.draft.steer ? ` · ${r.day.draft.steer}` : ''}  (${r.decision.id})`, ...D.dayLines(v).map(l => '  ' + l)].join('\n')
+        line = [`Drafted ${r.day.date}${v.draft.from ? ` from ${v.draft.from}` : ''}${D.clockLine(v) ? `, ${D.clockLine(v)}` : ''}: ${mine.length} block(s), ${mine.reduce((n, b) => n + b.end - b.start, 0)} min, ${r.day.draft.waiting.length} waiting${r.day.draft.steer ? ` · ${r.day.draft.steer}` : ''}  (${r.decision.id})`, ...D.dayLines(v).map(l => '  ' + l)].join('\n')
         out = { day: v, decision: r.decision.id }
       } else if (cmd === 'run' && sub === 'start') {
-        out = { run: B.startRun(brain, one('--note')) }
+        out = { run: B.startRun(brain, one('--note'), { owner: await findOwner() }) }
         line = `Run ${out.run.id} started`
       } else if (cmd === 'run' && sub === 'done') {
         out = { run: B.endRun(brain, one('--note')) }
@@ -239,13 +276,14 @@ try {
         out.types = types
         line = `Run ${out.run.id} done · ${out.run.decisions} decision(s)${Object.keys(types).length ? ': ' + Object.entries(types).map(([k, v]) => `${v} ${k}`).join(', ') : ''}`
       } else if (cmd === 'run') {
-        fail('run start | run done')
+        fail('run start | run done | run settle')
       } else if (cmd === 'undo') {
         if (!sub) fail('undo <decision id>')
         out = await B.undoDecision(ROOT, brain, sub)
         line = `Undid ${out.id}: ${out.type} · ${out.summary}`
       } else fail(`unknown command: ${cmd}\n${USAGE}`)
       if (!DRY) await B.writeBrain(ROOT, brain)
+      if (settled) { line = `${settledLine(settled)}\n${line}`; out = { ...out, settled: { id: settled.id, note: settled.note } } }
       say(line + (DRY && cmd !== 'place' ? '  (dry run, nothing written)' : ''), out)
     })
   }

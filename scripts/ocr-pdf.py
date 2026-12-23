@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """OCR a PDF with macOS's Vision framework, for pages whose embedded text layer is unusable.
 
-    <venv>/bin/python scripts/ocr-pdf.py <file.pdf> [--dpi 400] [--pages 1,2,5-9]
+    <venv>/bin/python scripts/ocr-pdf.py <file.pdf> [--dpi 400] [--pages 1,2,5-9] [--seconds N]
 
-Prints JSON: {"pages": [{"page": 1, "text": "..."}, ...], "engine": "vision", "dpi": 400}
+Prints JSON: {"pages": [{"page": 1, "text": "..."}, ...], "total": 51, "engine": "vision", "dpi": 400}
+--seconds N: stop after the page being read once N seconds have passed (SPEC 20.133); at least one page is read, and
+`total`, the PDF's page count, says whether any are left.
 
 Why Vision and not tesseract/Paddle/a cloud API: measured 2026-09-18 against the two pages of FCS298's Kunka
 scan whose embedded text layer happens to be intact, Vision in *accurate* mode scores 0.974 character
@@ -14,7 +16,7 @@ The one thing that matters: VNRequestTextRecognitionLevel is **Accurate = 0, Fas
 "looks like the higher setting" drops word accuracy from 0.892 to 0.521 and produces plausible-looking output
 with systematic c->L and m->ni confusions — wrong in a way that reads as a bad scan rather than a bad call.
 """
-import json, sys, os
+import json, sys, os, time
 
 try:
     import fitz, Vision, Quartz
@@ -82,13 +84,15 @@ def parse_pages(spec, n):
 
 
 def main():
+    started = time.monotonic()
     args = sys.argv[1:]
     if not args:
-        print(json.dumps({"error": "usage: ocr-pdf.py <file.pdf> [--dpi N] [--pages 1,3-5]"}))
+        print(json.dumps({"error": "usage: ocr-pdf.py <file.pdf> [--dpi N] [--pages 1,3-5] [--seconds N]"}))
         return 1
     pdf = args[0]
     get = lambda k, d: (args[args.index(k) + 1] if k in args else d)
     dpi = int(get("--dpi", 400))
+    seconds = get("--seconds", None)
     doc = fitz.open(pdf)
     import tempfile
     pages = []
@@ -110,7 +114,9 @@ def main():
                 chunks.append(ocr_png(png))
                 os.remove(png)
             pages.append({"page": i + 1, "text": "\n".join(c for c in chunks if c).strip()})
-    print(json.dumps({"pages": pages, "engine": "vision", "dpi": dpi}))
+            if seconds is not None and time.monotonic() - started >= float(seconds):
+                break
+    print(json.dumps({"pages": pages, "total": doc.page_count, "engine": "vision", "dpi": dpi}))
     return 0
 
 

@@ -68,6 +68,11 @@ export async function movePage(root, fromRel, toRel, { dry = false, recentMs = N
   return moved
 }
 
+// A page's name inside a link, as the app writes it and `decodeURI` reads it back.
+export function linkName(name) {
+  let open = 0; const s = name.replace(/%/g, '%25').replace(/ /g, '%20').replace(/"/g, '%22'), close = [...s].every(ch => (open += ch === '(' ? 1 : ch === ')' ? -1 : 0) >= 0) && open === 0
+  return close ? s : s.replace(/\(/g, '%28').replace(/\)/g, '%29')
+}
 // What inside a page names the page itself: `<Title>.assets/…` in every element's src, and the `# Title` heading when it
 // still says what the page used to be called. Nothing else is touched — a heading the student rewrote stays his.
 export async function followTitle(root, fromRel, toRel) {
@@ -96,9 +101,13 @@ export async function followTitle(root, fromRel, toRel) {
   const md = await fs.readFile(mf, 'utf8').catch(() => null)
   if (md == null) return
   const esc = from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  let next = md.replace(new RegExp(`^#\\s+${esc}\\s*$`, 'm'), `# ${to}`)
+  let next = md.replace(new RegExp(`^#[ \\t]+${esc}[ \\t]*(?=\\r?$)`, 'm'), () => `# ${to}`)
   // Markdown image and file links into the page's own folder follow too, raw and percent-encoded (`![](Old.assets/x.png)`).
-  next = next.split(`${from}.assets/`).join(`${to}.assets/`).split(`${encodeURIComponent(from)}.assets/`).join(`${encodeURIComponent(to)}.assets/`)
+  // The name starts where a link's folder starts, so a page called Notes leaves `Lecture Notes.assets/` alone. It is found in
+  // any spelling a page may hold, and written the way the app writes and reads a link (`decodeURI`): spaces as %20, a bracket
+  // without its pair and a real % encoded, the rest as it is. Between < and > a name stands as it is.
+  const old = [...new Set([from, linkName(from), from.replace(/ /g, '%20'), encodeURI(from), encodeURIComponent(from), encodeURIComponent(from).replace(/\(/g, '%28').replace(/\)/g, '%29')])].sort((a, b) => b.length - a.length).map(x => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
+  next = next.replace(new RegExp(`(^|[(<"'/=[\`]|\\(\\s+|\\]:\\s*|,\\s+)(${old})\\.assets/`, 'gm'), (m, pre, name, at) => `${pre}${/<[^>\n]*$/.test(next.slice(Math.max(0, at - 300), at) + pre) && !/<[a-z]+ [^>\n]*$/i.test(next.slice(Math.max(0, at - 300), at)) ? to : linkName(to)}.assets/`)
   if (next !== md) await writeAtomic(mf, next)
 }
 
@@ -140,9 +149,14 @@ export async function followHub(root, moves) {
 // in two notebooks is ambiguous and neither is touched). → [{ bag, key, before }] for an exact undo.
 export async function followSyncState(root, moves) {
   const f = path.join(root, 'Hub', '_sync-state.json')
-  const st = await readJson(f, null)
+  const st = await readJson(f, null); if (!st) return []
+  const changed = followSyncDoc(st, moves)
+  if (changed.length) await writeAtomic(f, json(st))
+  return changed
+}
+// The same on a document in hand: lib/winter-weeks.mjs follows a renamed page and its week in one write.
+export function followSyncDoc(st, moves) {
   const changed = []
-  if (!st) return changed
   for (const { from, to } of moves) {
     const a = splitRel(from), b = splitRel(to), cid = String(COURSES[a.courseKey]?.id ?? '')
     for (const bag of ['files', 'pages']) {
@@ -159,7 +173,6 @@ export async function followSyncState(root, moves) {
       }
     }
   }
-  if (changed.length) await writeAtomic(f, json(st))
   return changed
 }
 export async function restoreSyncState(root, changed) {

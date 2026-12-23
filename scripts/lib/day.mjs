@@ -4,18 +4,23 @@
 // is `removed` there and Claude never proposes it again on that date. Nothing refills a hole by itself — no packer
 // draft on the screen, no session started because a screen opened. The packer (src/dayplan.js) still does the
 // arithmetic: what the day holds, the free time, and a proposal in Claude's brief he may keep or discard.
+//
+// Two clocks (SPEC §20.138). Minutes are Toronto's: a day is a Toronto date, and every number stored or computed here counts from its
+// midnight. Every HH:MM that comes in or goes out is on the student's clock, wherever he is: `g.clock.shift` minutes ahead of Toronto's.
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { COURSES, localStamp, todayIso } from './terms.mjs'
 import { readJson, writeAtomic } from './problems.mjs'
 import { decide, reasonOf, brainEnabled, withLock } from './brain.mjs'
-import { noteDay, readEstimates } from './work.mjs'
+import { noteDay, readEstimates, workedOf, blockWorkedOf } from './work.mjs'
 import { parsePage, newId } from '../../server/format.js'
 import { rowsFor } from '../../src/todo.js'
+import { readTicked } from './ticked.mjs'
 import { parseMyTasks, MY_TASKS } from '../../src/mytasks.js'
 import { expandMeetings, addDays, weekdayOf, shortIso } from '../../src/calendar.js'
-import { packDay, busyFor, freeIntervals, candidateOf, windowFor, withDefaults, toMin, hm, span, DEFAULT_PREFS, calibrationInForce } from '../../src/dayplan.js'
-import { wallsOf, snapStart, pushDown, overlaps } from '../../src/today.js'
+import { packDay, busyFor, freeIntervals, candidateOf, windowFor, withDefaults, toMin, hm, span, DEFAULT_PREFS, calibrationInForce, heldTest, awayDays, lightDay, prefsOn } from '../../src/dayplan.js'
+import { wallsOf, snapStart, pushDown, overlaps, unwrapped, tagHours } from '../../src/today.js'
+import { clockOn, TORONTO } from './his-zone.mjs'
 
 export const DAY_JSON = root => path.join(root, 'Hub', '_day.json')
 export const ATT_JSON = root => path.join(root, 'Hub', '_attendance.json')
@@ -36,12 +41,20 @@ const oneLine = (v, name, min, max) => { const s = String(v ?? '').replace(/\s+/
 // Minutes as a clock that does not wrap: 25:30 is half past one the next morning. The brief speaks this way so Claude
 // can say a late block back the same way; the page and the screen print 01:30.
 export const clock = min => `${Math.floor(min / 60)}:${String(min % 60).padStart(2, '0')}`
+// His clock, for the day g holds: an hour said (hm, wraps), a stretch of hours, a clock that does not wrap, and an HH:MM of his
+// read back as a minute of the day (null when it is no time; before the day's start, its start).
+const shiftOf = g => g?.clock?.shift || 0
+const said = (g, m) => hm(m + shiftOf(g))
+const saidSpan = (g, a, b) => span(a + shiftOf(g), b + shiftOf(g))
+const clockOf = (g, m) => clock(Math.max(0, m + shiftOf(g)))
+const beganAt = b => b.began ?? b.start          // an event's own hour, when the day's start cuts it (gatherDay)
+const minOf = (g, v) => { const m = toMin(v); return m == null ? null : shiftOf(g) ? Math.max(0, m - shiftOf(g)) : m }
 const sumOf = list => list.reduce((n, i) => n + (i.end - i.start), 0)
 const byStart = (a, b) => a.start - b.start || a.end - b.end
 const kindOfRow = r => (r.type === 'hand-in' ? 'due' : r.type === 'mine' ? 'mine' : (r.task?.kind || 'other'))
 
 // ---- the preferences ----------------------------------------------------------------------------------------------
-const PREFS_NOTE = "Today's work — the standing preferences (SPEC §22, §23). Minutes are minutes; times are HH:MM, and 27:00 is 03:00 the next day. Edit and save; the next draft reads it."
+const PREFS_NOTE = "Today's work — the standing preferences (SPEC §22, §23). Minutes are minutes; times are HH:MM on your own clock, wherever you are (the fixed engagements: Toronto's), and 27:00 is 03:00 the next day. Edit and save; the next draft reads it."
 export async function readPrefs(root, { create = false } = {}) {
   let prefs = await readJson(PREFS_JSON(root), null), created = false
   if (!prefs) {
@@ -68,14 +81,17 @@ export async function setMealMinutes(root, name, minutes) {
 // Hub/_day.json is { version: 3, days: { "<date>": day } }. A day keeps only what was decided and done to it:
 //   blocks     [{ id, rowId, title, course, courseKey, color, kind, start, end, by: 'claude'|'student', state: 'draft'|'confirmed', why, confirmedAt }]
 //   removed    [rowId] — rows the student took off this day; Claude never proposes them again here
-//   meals      { Lunch: '13:10' } — a meal he dragged, for the day
+//   meals      { Lunch: '13:10' } — a meal he dragged, for the day (Toronto's hour, as the blocks' minutes are)
 //   workable   { eventId: true|false } — an event he can or cannot work through
-//   draft      { by, at, decision, reason, steer, note, from, picks: [rowId], waiting: [{ rowId, why }] } — Claude's last draft
+//   draft      { by, at, decision, reason, steer, note, from, picks: [rowId], waiting: [{ rowId, why }], zone } — Claude's last draft; `from`
+//              is Toronto's hour, `zone` the one its words were written in when his clock was not Toronto's
 //   request    { note, at } — what he asked for when he pressed Draft, read by the brief
 //   confirmedAt, sent: { at, created, updated, deleted }, updatedAt
 // What the day holds (classes, walks, events, meals) is never stored: it is read again from the plan and the calendar.
 export const emptyDay = date => ({ date, blocks: [], removed: [], meals: {}, workable: {}, draft: null, request: null, confirmedAt: null, sent: null, updatedAt: null })
-const BLOCK_KEYS = ['id', 'rowId', 'title', 'course', 'courseKey', 'color', 'kind', 'start', 'end', 'by', 'state', 'why', 'confirmedAt', 'done']
+// `of`: the row's minutes when the block was drafted shorter than them — a piece of its task (SPEC §20.122). `zone`: whose clock the
+// hours in its `why` are on, when it is not Toronto's (SPEC §20.138).
+const BLOCK_KEYS = ['id', 'rowId', 'title', 'course', 'courseKey', 'color', 'kind', 'start', 'end', 'by', 'state', 'why', 'confirmedAt', 'done', 'of', 'zone']
 const cleanBlock = b => Object.fromEntries(BLOCK_KEYS.filter(k => b[k] !== undefined && b[k] !== null && b[k] !== false).map(k => [k, b[k]]))
 function normalize(d, date) {
   if (!d || typeof d !== 'object') return emptyDay(date)
@@ -100,62 +116,86 @@ export async function readDays(root) {
 const stored = day => ({ date: day.date, blocks: (day.blocks || []).map(cleanBlock), removed: day.removed || [], meals: day.meals || {}, workable: day.workable || {}, draft: day.draft || null, request: day.request || null, confirmedAt: day.confirmedAt || null, sent: day.sent || null, updatedAt: day.updatedAt || null })
 
 // The calendar readback's timed events, cut to one day: one running past midnight ends at 24:00 + its hour, one begun
-// the day before starts at 00:00. All-day rows are not events.
-function eventsFor(cal, d) {
+// the day before starts at 00:00 (`whole`: with `began`, the minute it did, which is under 0). All-day rows are not events; the one that says he is away makes the day light, read by
+// awayDays (src/dayplan.js, SPEC §20.117).
+function eventsFor(cal, d, { begun = true, whole = false } = {}) {
   const out = []
   for (const ev of cal?.events || []) {
     if (!ev.start || !ev.end || ev.allDay) continue
     const sd = String(ev.start).slice(0, 10), ed = String(ev.end).slice(0, 10)
-    if (sd > d || ed < d) continue
+    if (sd > d || ed < d || (!begun && sd < d)) continue
     const start = sd === d ? String(ev.start).slice(11, 16) : '00:00'
     const days = Math.round((new Date(ed + 'T12:00:00') - new Date(d + 'T12:00:00')) / 864e5)
     const endMin = Math.min(2880, days * 1440 + (toMin(String(ev.end).slice(11, 16)) ?? 0))
     if ((toMin(start) ?? 0) >= endMin) continue
-    out.push({ id: ev.id || null, date: d, start, end: clock(endMin), allDay: false, title: ev.title || 'Busy', location: ev.location || null, slate: !!ev.slate })
+    out.push({ id: ev.id || null, date: d, start, end: clock(endMin), allDay: false, title: ev.title || 'Busy', location: ev.location || null, slate: !!ev.slate, ...(whole && sd < d ? { began: toMin(String(ev.start).slice(11, 16)) - 1440 * Math.round((new Date(d + 'T12:00:00') - new Date(sd + 'T12:00:00')) / 864e5) } : {}) })
   }
   return out
 }
 
 // gatherDay(root, { date, now }) → everything a day is made of, read once: the plan's rows for the date, the classes
 // of the day and the next, the calendar's events, the preferences, the work log, and the day as it stands. `now`
-// (HH:MM) is the hour a draft for today starts from.
-export async function gatherDay(root, { date = todayIso(), now = null, createPrefs = false } = {}) {
+// (HH:MM, his clock) is the hour a draft for today starts from. `zone`: another than his own (the plan card's --zone).
+export async function gatherDay(root, { date = todayIso(), now = null, createPrefs = false, zone } = {}) {
   if (!ISO.test(String(date || ''))) throw new Error('date: YYYY-MM-DD')
-  const nowMin = now == null ? null : toMin(now)
+  const g0 = { clock: clockOn(date, zone) }, shift = shiftOf(g0)
+  const nowMin = now == null ? null : minOf(g0, now)
   if (now != null && nowMin == null) throw new Error('now: HH:MM')
-  const { prefs, created } = await readPrefs(root, { create: createPrefs })
+  const { prefs: his, created } = await readPrefs(root, { create: createPrefs })
+  const prefs = shift ? prefsOn(his, shift) : his
   const HUB = path.join(root, 'Hub')
   const [plan, hub, cal, brain, worklog, att, file, est] = await Promise.all([...['_plan.json', '_hub.json', '_calendar.json', '_brain.json', '_work-log.json', '_attendance.json'].map(f => readJson(path.join(HUB, f), null)), readDays(root), readEstimates(root)])
   const codes = (hub?.courses || []).map(c => c.code)
   const mine = parseMyTasks(await fs.readFile(path.join(root, MY_TASKS), 'utf8').catch(() => ''), codes.length ? codes : Object.values(COURSES).map(c => c.code))
   const tomorrow = addDays(date, 1)
   const covered = d => !!plan?.meetings?.length && (plan.since || plan.from || '9999') <= d && d <= (plan.to || '0000')
-  const meetingsOn = d => (covered(d) ? plan.meetings.filter(m => m.date === d) : expandMeetings(d, d))
+  // past the plan's days, the timetable with Claude's word on each class (SPEC §20.93), as the plan has it
+  const brainOn = await brainEnabled(root), classes = brainOn ? brain?.classes || null : null
+  const meetingsOn = d => (covered(d) ? plan.meetings.filter(m => m.date === d) : expandMeetings(d, d, { classes }))
   const meetings = [...meetingsOn(date), ...meetingsOn(tomorrow)]
-  const events = [...eventsFor(cal, date), ...eventsFor(cal, tomorrow)]
+  // On another clock than Toronto's, its midnight falls in the middle of his night, his morning or his evening. An event across it
+  // keeps the hour it began; one that starts after his day's end is the next date's, which holds it too. To the west his day runs
+  // on past that midnight: what the next date holds before its end is on it.
+  const events = [...eventsFor(cal, date, { whole: !!shift }).filter(e => !(shift > 0 && toMin(e.start) >= toMin(prefs.hardEnd) && toMin(e.end) > 1440)), ...eventsFor(cal, tomorrow)]
+  if (shift < 0) for (const e of eventsFor(cal, tomorrow, { begun: false })) if (toMin(e.start) + 1440 < toMin(prefs.hardEnd)) events.push({ ...e, date, start: clock(toMin(e.start) + 1440), end: clock(toMin(e.end) + 1440) })
+  const away = awayDays(cal, [date, tomorrow], prefs)   // { date: { title, … } } for the days his calendar says he is away
   // `past: 'all'`: a finished to-do of a class gone by stays a row (done), so a block knows it is done rather than orphaned.
-  const rows = rowsFor({ plan, hub, tests: plan?.tests || [], today: date, now: now || null, testHorizon: 14, mine, courses: hub?.courses || [], past: 'all' })
+  const rows = rowsFor({ plan, hub, tests: plan?.tests || [], today: date, now: now ? (shift ? unwrapped(nowMin) : now) : null, testHorizon: 14, mine, courses: hub?.courses || [], past: 'all', ticked: (await readTicked(root)).rows })
   for (const r of rows) if (est.rows[r.id]) r.estimate = est.rows[r.id]     // his own minutes, over Claude's and the default
   const day = file.days[date] ? { ...file.days[date], blocks: file.days[date].blocks.map(b => ({ ...b })) } : emptyDay(date)
   // A class he says he will not be at (the attendance file, ahead of the class): its hours are his.
   const skipped = Object.entries(att?.classes || {}).filter(([, a]) => a && a.attended === false).map(([id]) => id).filter(id => meetings.some(m => m.id === id))
   const calibration = worklog?.calibration || {}
   const doneMinutes = (worklog?.sessions || []).filter(s => (s.date || String(s.start || '').slice(0, 10)) === date).reduce((n, s) => n + (Number(s.minutes) || 0), 0)
-  return { root, date, now: now || null, nowMin, prefs, prefsCreated: created, plan, hub, cal, brain, worklog, file, day, rows, meetings, events, mine, skipped, estimates: est.rows, calibration, doneMinutes, tests: plan?.tests || [], brainOn: await brainEnabled(root) }
+  // What the log holds of each row unfinished (a piece ticked, the timer's *Not yet*): the row takes what is left (§20.122).
+  const worked = workedOf(worklog), blockWorked = blockWorkedOf(worklog)
+  return { root, date, clock: g0.clock, now: now || null, nowMin, prefs, prefsCreated: created, plan, hub, cal, brain, worklog, file, day, rows, meetings, events, mine, skipped, estimates: est.rows, calibration, doneMinutes, worked, blockWorked, tests: plan?.tests || [], brainOn, away }
 }
 
+// The light day's numbers for g's date, with what makes it one (SPEC §20.117), or null on an ordinary day.
+export const lightOf = (g, date = g.date) => (g.away?.[date] ? { ...g.away[date], ...lightDay(date, g.prefs) } : null)
 // The preferences for the day: a meal the student dragged sits where he put it and does not slide.
 export const prefsOf = (g, day = g.day) => (day.meals && Object.keys(day.meals).length ? { ...g.prefs, meals: (g.prefs.meals || []).map(m => (day.meals[m.name] ? { ...m, start: day.meals[m.name], slide: 0 } : m)) } : g.prefs)
-export const busyOf = (g, day = g.day) => busyFor({ date: g.date, meetings: g.meetings, events: g.events, prefs: prefsOf(g, day), workable: day.workable, skipped: g.skipped })
+export const busyOf = (g, day = g.day) => busyFor({ date: g.date, meetings: g.meetings, events: g.events, prefs: prefsOf(g, day), workable: day.workable, skipped: g.skipped, tests: g.tests, away: g.away })
 const rowDone = (g, rowId) => !!g.rows.find(r => r.id === rowId)?.done
+// A piece (SPEC §20.122): a block drafted shorter than its row (`of`) that does not finish it. What the work log holds of the
+// row unfinished, less the block's own, plus the block itself: when under ten minutes of the row would be left, it is the
+// last piece and ticks the task the normal way — the ten-minute floor would otherwise keep a finished task open for ever.
+export function isPiece(g, b, c) {
+  const len = b.end - b.start
+  if (!(b.of > len) || !c || rowDone(g, b.rowId)) return false
+  const whole = c.estimate?.whole ?? c.minutes
+  const before = (g.worked?.[b.rowId] || 0) - (g.blockWorked?.[b.id] || 0)
+  return whole - before - len >= 10
+}
 // Every row weighed for the day — its minutes, its deadline, whether it happens in the room, whether the student took it off.
 export function weigh(g, day = g.day) {
   const p = g.prefs, window = windowFor(g.date, p)
   const tomorrow = addDays(g.date, 1), tw = windowFor(tomorrow, p)
-  const tomorrowFree = freeIntervals(busyFor({ date: tomorrow, meetings: g.meetings, events: g.events, prefs: p, skipped: g.skipped }), tw.start, tw.end, p.gap)
+  const tomorrowFree = freeIntervals(busyFor({ date: tomorrow, meetings: g.meetings, events: g.events, prefs: p, skipped: g.skipped, tests: g.tests, away: g.away }), tw.start, tw.end, p.gap)
   const candidates = new Map()
   for (const r of g.rows) {
-    const c = candidateOf(r, { date: g.date, prefs: p, dials: null, notToday: day.removed || [], calibration: g.calibration, tests: g.tests, tomorrowFree, window })
+    const c = candidateOf(r, { date: g.date, prefs: p, dials: null, notToday: day.removed || [], calibration: g.calibration, tests: g.tests, tomorrowFree, window, worked: g.worked })
     if (c) candidates.set(c.rowId, c)
   }
   return { candidates, window, tomorrowFree }
@@ -176,13 +216,27 @@ function dressed(g, b) {
 
 // ---- the day as the screen reads it ----------------------------------------------------------------------------------
 // viewDay(g) → the day with what it holds: the blocks with their row's state (done), the classes with what happens in
-// them, the walks, the events and meals, the window — and the lane it is drawn on.
+// them, the walks, the events and meals, the window — and the lane it is drawn on. Away from Toronto's clock it carries `clock`
+// { zone, city, shift }: its minutes stay Toronto's, its words are on his clock, and an hour from another clock names its city.
 export function viewDay(g, day = g.day) {
-  const { candidates, window } = weigh(g, day)
-  const busy = busyOf(g, day).map(b => ({ ...b }))
+  const { candidates, window } = weigh(g, day), shift = shiftOf(g)
+  const busy = busyOf(g, day).filter(b => b.end + shift > 0).map(b => ({ ...b }))
   attachInRoom(busy, candidates, g.date)
-  const blocks = day.blocks.map(b => ({ ...dressed(g, b), done: !!b.done || rowDone(g, b.rowId) })).sort(byStart)
-  return { ...stored(day), blocks, busy, window: { start: hm(window.start), end: window.end === 1440 ? '24:00' : hm(window.end), hardEnd: hm(window.hardEnd), startMin: window.start, endMin: window.end, hardEndMin: window.hardEnd } }
+  // A piece (SPEC §20.122) ticks only itself (`done`); the last piece of a task is not one, and ticks the task.
+  const blocks = day.blocks.map(b => ({ ...dressed(g, b), done: !!b.done || rowDone(g, b.rowId), piece: isPiece(g, b, candidates.get(b.rowId)) })).sort(byStart)
+  const view = { ...stored(day), blocks, busy, away: lightOf(g), window: { start: said(g, window.start), end: window.end + shift === 1440 ? '24:00' : said(g, window.end), hardEnd: said(g, window.hardEnd), startMin: window.start, endMin: window.end, hardEndMin: window.hardEnd } }
+  const d = view.draft
+  view.blocks = blocks.map(b => (b.why ? { ...b, why: wordsIn(g, b.why, b.zone) } : b))
+  if (d) view.draft = { ...d, reason: wordsIn(g, d.reason, d.zone), steer: wordsIn(g, d.steer, d.zone), waiting: (d.waiting || []).map(w => ({ ...w, why: wordsIn(g, w.why, d.zone) })), from: shift && d.from ? clockOf(g, toMin(d.from)) : d.from }
+  if (shift) view.clock = g.clock
+  return view
+}
+// Words written with the hours of a zone (none: Toronto), read on his clock now: the same clock, as they are; another, each hour
+// says its city.
+function wordsIn(g, text, zone) {
+  if (!text) return text
+  const from = clockOn(g.date, zone || TORONTO)
+  return from.shift === shiftOf(g) ? text : tagHours(text, from.city)
 }
 
 // ---- the student's acts ------------------------------------------------------------------------------------------------------
@@ -191,7 +245,8 @@ export function viewDay(g, day = g.day) {
 // what it lands on is pushed later (src/today.js pushDown), and every block that changes is a draft again until he
 // confirms it — his answer of 2026-09-29: "all draft until Confirm".
 const hardEndOf = g => windowFor(g.date, g.prefs).hardEnd
-const parse = (v, name) => { const m = typeof v === 'number' ? v : toMin(v); if (m == null) throw new Error(`${name}: HH:MM`); return m }
+// A number is a minute of the day, as the screen holds it; an HH:MM is on his clock.
+const parse = (g, v, name) => { const m = typeof v === 'number' && Number.isFinite(v) ? v : toMin(v) == null ? null : toMin(v) - shiftOf(g); if (m == null) throw new Error(`${name}: HH:MM`); return m }
 const touched = day => ({ ...day, updatedAt: localStamp() })
 function settle(g, day, anchor, { moved: mine = [] } = {}) {
   const walls = wallsOf(busyOf(g, day))
@@ -205,7 +260,7 @@ function settle(g, day, anchor, { moved: mine = [] } = {}) {
 }
 function landing(g, day, { id = null, start, len }) {
   const walls = [...wallsOf(busyOf(g, day)), ...day.blocks.filter(b => b.id !== id && (b.done || rowDone(g, b.rowId))).map(b => ({ start: b.start, end: b.end }))]
-  const lo = 0, hi = hardEndOf(g)
+  const lo = Math.max(0, -shiftOf(g)), hi = hardEndOf(g)          // from his midnight, or Toronto's when that comes later
   if (len < 5) throw new Error('a block is at least five minutes')
   if (len > hi) throw new Error('longer than the day')
   return snapStart(Math.max(lo, Math.min(start, hi - len)), len, walls, lo, hi)
@@ -217,7 +272,7 @@ export function placeRow(g, day, { rowId, start, end }) {
   if (r.done) throw new Error(`“${r.title}” is done already`)
   const c = weigh(g, day).candidates.get(rowId)
   if (c?.inClass) throw new Error(`“${r.title}” happens in the room — it is on the class already`)
-  const s0 = parse(start, 'start'), e0 = parse(end, 'end')
+  const s0 = parse(g, start, 'start'), e0 = parse(g, end, 'end')
   const on = day.blocks.find(b => b.rowId === rowId && !b.done)
   if (on) return moveBlock(g, { ...day, removed: (day.removed || []).filter(x => x !== rowId) }, { id: on.id, start: s0, end: s0 + (e0 - s0) })
   const s = landing(g, day, { start: s0, len: e0 - s0 })
@@ -228,7 +283,7 @@ export function placeRow(g, day, { rowId, start, end }) {
 export function moveBlock(g, day, { id, start, end }) {
   const b = day.blocks.find(x => x.id === id); if (!b) throw new Error(`no block ${id} on ${g.date}`)
   if (b.done || rowDone(g, b.rowId)) throw new Error('that one is done — it stays where it happened')
-  const s0 = parse(start, 'start'), e0 = parse(end, 'end')
+  const s0 = parse(g, start, 'start'), e0 = parse(g, end, 'end')
   let s = s0, e = e0
   if (s0 === b.start && e0 !== b.end) {
     // The foot: it stops at the next wall.
@@ -250,6 +305,16 @@ export function removeBlock(g, day, { id }) {
   return { day: touched({ ...day, blocks, removed: done || still ? day.removed : [...new Set([...(day.removed || []), b.rowId])] }), notice: null }
 }
 // Confirmed: solid, his. `ids` null confirms every draft on the day.
+// A piece's tick (SPEC §20.122): the block is done, its task is not — the row stays open and takes what is left once the
+// work log holds the piece (the caller writes it: work.mjs pieceWork). `done: false` takes the tick back.
+export function tickPiece(g, day, { id, done = true } = {}) {
+  const b = day.blocks.find(x => x.id === id)
+  if (!b) throw new Error('no such block on this day')
+  if (rowDone(g, b.rowId)) throw new Error('its task is done already')
+  if (!isPiece(g, b, weigh(g, day).candidates.get(b.rowId))) throw new Error('that block is the whole task, or the last of it — tick the task itself')
+  const blocks = day.blocks.map(x => { if (x.id !== id) return x; const y = { ...x }; if (done) y.done = true; else delete y.done; return y })
+  return { day: touched({ ...day, blocks }), notice: null, block: dressed(g, b) }
+}
 export function confirmBlocks(g, day, { ids = null } = {}) {
   const at = localStamp(), want = ids ? new Set(ids) : null
   let n = 0
@@ -264,9 +329,9 @@ export function moveMeal(g, day, { name, start }) {
   const meals = { ...(day.meals || {}) }
   if (start === null) delete meals[name]
   else if (start !== undefined) {
-    const s = parse(start, 'start'), len = Number(meal.minutes) || 45
-    const hard = wallsOf(busyFor({ date: g.date, meetings: g.meetings, events: g.events, prefs: { ...g.prefs, meals: [] }, workable: day.workable, skipped: g.skipped }))
-    const hit = hard.find(x => x.start < s + len && s < x.end); if (hit) throw new Error(`${name} would sit on ${hit.title} ${span(hit.start, hit.end)}`)
+    const s = parse(g, start, 'start'), len = Number(meal.minutes) || 45
+    const hard = wallsOf(busyFor({ date: g.date, meetings: g.meetings, events: g.events, prefs: { ...g.prefs, meals: [] }, workable: day.workable, skipped: g.skipped, tests: g.tests, away: g.away }))
+    const hit = hard.find(x => x.start < s + len && s < x.end); if (hit) throw new Error(`${name} would sit on ${hit.title} ${saidSpan(g, hit.start, hit.end)}`)
     meals[name] = clock(s)
   }
   const next = { ...day, meals }
@@ -287,54 +352,60 @@ export function setWorkable(g, day, { id, on }) {
 // ---- Claude's draft -------------------------------------------------------------------------------------------------
 // briefDay(g, { from }) → everything Claude needs to draft the day and nothing he has to go and read: the hours the day
 // holds and leaves, what the student has already put on it (it stays), what he took off (never propose it here), his note, every
-// row with its minutes and deadline, and the packer's arithmetic.
+// row with its minutes and deadline, and the packer's arithmetic. Every hour in it is on his clock, and so are the hours Claude
+// sends back; away from Toronto's clock `clock` says so, and an hour in a row's own words says "Toronto".
 export function briefDay(g, { from = g.now, runSteer = null } = {}) {
   const day = g.day
   const { candidates, window, tomorrowFree } = weigh(g, day)
-  const p = g.prefs, busy = busyOf(g, day)
+  const p = g.prefs, shift = shiftOf(g), busy = busyOf(g, day).filter(b => b.end + shift > 0)
   attachInRoom(busy, candidates, g.date)
-  const fromMin = from == null ? null : toMin(from)
+  const fromMin = from == null ? null : minOf(g, from)
+  const his = list => (shift ? list.map(m => ({ ...m, start: clockOf(g, toMin(m.start)), ...(m.end ? { end: clockOf(g, toMin(m.end)) } : {}) })) : list)
   const stays = day.blocks.filter(b => b.by === 'student' || b.state === 'confirmed' || b.done).map(b => ({ ...dressed(g, b), done: !!b.done || rowDone(g, b.rowId) }))
   const mine = day.blocks.filter(b => b.by === 'claude').map(b => dressed(g, b))
   const taken = [...busy, ...stays.map(b => ({ start: b.start, end: b.end, kind: 'block' }))]
   const start = fromMin != null ? Math.max(window.start, fromMin) : window.start
   const free = freeIntervals(taken, start, window.end, p.gap), late = freeIntervals(taken, Math.max(start, window.end), window.hardEnd, p.gap)
-  const packed = packDay({ date: g.date, now: fromMin, rows: g.rows, meetings: g.meetings, events: g.events, prefs: prefsOf(g, day), kept: stays.map(b => ({ rowId: b.rowId, start: b.start, end: b.end, title: b.title })), notToday: day.removed || [], skipped: g.skipped, calibration: g.calibration, tests: g.tests, doneMinutes: g.doneMinutes, workable: day.workable })
-  const at = i => `${clock(i.start)}–${clock(i.end)}`
+  const packed = packDay({ date: g.date, now: fromMin, rows: g.rows, meetings: g.meetings, events: g.events, prefs: prefsOf(g, day), kept: stays.map(b => ({ rowId: b.rowId, start: b.start, end: b.end, title: b.title, done: b.done })), notToday: day.removed || [], skipped: g.skipped, calibration: g.calibration, tests: g.tests, doneMinutes: g.doneMinutes, workable: day.workable, away: g.away, worked: g.worked })
+  const light = lightOf(g)
+  const at = i => `${clockOf(g, i.start)}–${clockOf(g, i.end)}`
   const dow = weekdayOf(g.date)
   const onDay = new Map(stays.map(b => [b.rowId, at(b)]))
   const horizon = t => t.date && (new Date(t.date + 'T12:00:00') - new Date(g.date + 'T12:00:00')) / 864e5
   return {
-    date: g.date, weekday: dow, from: fromMin != null ? clock(fromMin) : null, window: { start: clock(window.start), end: clock(window.end), hardEnd: clock(window.hardEnd) },
-    budget: { standing: p.budget[dow] ?? 240 },
+    date: g.date, weekday: dow, ...(shift ? { clock: { city: g.clock.city, zone: g.clock.zone, aheadOfToronto: `${shift < 0 ? '-' : ''}${clock(Math.abs(shift))}` } } : {}),
+    from: fromMin != null ? clockOf(g, fromMin) : null, window: { start: clockOf(g, window.start), end: clockOf(g, window.end), hardEnd: clockOf(g, window.hardEnd) },
+    budget: light ? { standing: light.budget, usual: light.usual } : { standing: p.budget[dow] ?? 240 },
+    // An away day (SPEC §20.117): his own calendar says he is away. Light, not empty — checkDraft holds a draft to these.
+    away: light ? { title: light.title, from: light.from, to: light.to, budget: light.budget, maxBlocks: light.maxBlocks, maxBlock: light.maxBlock } : null,
     note: day.request?.note || null,
     runSteer: String(runSteer || '').replace(/\s+/g, ' ').trim().slice(0, 300) || null,     // this run only; below his note
-    prefs: { walk: p.walk, gap: p.gap, split: p.split, meals: prefsOf(g, day).meals, fixed: (p.fixed || []).filter(f => (!f.day || f.day === dow) && (!f.date || f.date === g.date)), tiers: p.tiers, tierNames: p.tierNames, testHorizon: p.testHorizon },
+    prefs: { walk: p.walk, gap: p.gap, split: p.split, meals: light ? [] : his(prefsOf(g, day).meals), fixed: light ? [] : his((p.fixed || []).filter(f => (!f.day || f.day === dow) && (!f.date || f.date === g.date))), tiers: p.tiers, tierNames: p.tierNames, testHorizon: p.testHorizon },
     student: {
       stays: stays.map(b => ({ row: b.rowId, title: b.title, at: at(b), state: b.done ? 'done' : b.state })),
       removed: (day.removed || []).map(id => ({ row: id, title: g.rows.find(r => r.id === id)?.title || null })),
       workable: day.workable, notGoing: busy.filter(b => b.skipped).map(b => b.title),
     },
-    yourDraft: mine.map(b => ({ row: b.rowId, title: b.title, at: at(b), why: b.why })),
-    busy: busy.map(b => ({ kind: b.kind, title: b.title, at: at(b), where: b.where || null, workable: !!b.workable, notGoing: b.skipped ? true : undefined, inside: b.inside?.map(x => x.title) || undefined, id: b.id || undefined })),
+    yourDraft: mine.map(b => ({ row: b.rowId, title: b.title, at: at(b), why: wordsIn(g, b.why, b.zone) })),
+    busy: busy.map(b => ({ kind: b.kind, title: b.title, at: at({ ...b, start: beganAt(b) }), where: b.where || null, workable: !!b.workable, notGoing: b.skipped ? true : undefined, test: b.test?.title || undefined, inside: b.inside?.map(x => x.title) || undefined, id: b.id || undefined })),
     free: free.map(i => ({ at: at(i), minutes: i.end - i.start })), late: late.map(i => ({ at: at(i), minutes: i.end - i.start })), freeMinutes: sumOf(free),
     tomorrow: { free: tomorrowFree.map(i => ({ at: at(i), minutes: i.end - i.start })), freeMinutes: sumOf(tomorrowFree) },
     rows: [...candidates.values()].map(c => ({
-      id: c.rowId, course: c.course, title: c.title, kind: c.kind, level: c.level, nature: c.nature, by: c.row.by || null, when: c.row.when || null,
-      daysLeft: c.dueAt?.days ?? null, wantedBefore: c.dueAt?.days === 0 && c.dueAt?.min != null ? clock(c.dueAt.min) : null, overdue: !!c.catchup, inRoom: !!c.inClass,
-      minutes: c.inClass ? 0 : c.minutes, estimate: c.inClass || !c.estimate ? null : { student: c.estimate.student ? c.estimate.base : null, claude: c.estimate.claude ? c.estimate.base : null, default: c.estimate.student || c.estimate.claude ? null : c.estimate.base, ratio: c.estimate.ratio },
+      id: c.rowId, course: c.course, title: c.title, kind: c.kind, level: c.level, nature: c.nature, by: c.row.by || null, when: wordsIn(g, c.row.when) || null,
+      daysLeft: c.dueAt?.days ?? null, wantedBefore: c.dueAt?.days === 0 && c.dueAt?.min != null ? clockOf(g, c.dueAt.min) : null, overdue: !!c.catchup, inRoom: !!c.inClass,
+      minutes: c.inClass ? 0 : c.minutes, worked: c.estimate?.worked || undefined, estimate: c.inClass || !c.estimate ? null : { student: c.estimate.student ? c.estimate.base : null, claude: c.estimate.claude ? c.estimate.base : null, default: c.estimate.student || c.estimate.claude ? null : c.estimate.base, ratio: c.estimate.ratio },
       test: c.testDriven ? { title: c.testDriven.title, date: c.testDriven.date, daysLeft: c.testDriven.daysLeft } : null, splittable: c.inClass ? false : !!c.splittable,
-      removed: c.excluded === 'not today' || undefined, onDay: onDay.get(c.rowId) || undefined, reason: c.row.reason || null, link: c.row.action?.url || c.row.action?.path || null,
+      removed: c.excluded === 'not today' || undefined, onDay: onDay.get(c.rowId) || undefined, reason: wordsIn(g, c.row.reason) || null, link: c.row.action?.url || c.row.action?.path || null,
     })),
     tests: (g.tests || []).filter(t => horizon(t) != null && horizon(t) >= 0 && horizon(t) <= p.testHorizon).map(t => ({ course: t.course, title: t.title, date: t.date, daysLeft: Math.round(horizon(t)) })),
     log: { doneToday: g.doneMinutes, calibration: calibrationInForce(g.calibration) },
-    packer: { planned: packed.numbers.planned, blocks: packed.blocks.filter(b => !b.pinned && !b.done).map(b => ({ row: b.rowId, start: clock(b.start), end: clock(b.end), title: b.title, why: b.why })), waiting: packed.unplaced.map(u => ({ row: u.rowId, title: u.title, why: u.why })) },
+    packer: { planned: packed.numbers.planned, blocks: packed.blocks.filter(b => !b.pinned && !b.done).map(b => ({ row: b.rowId, start: clockOf(g, b.start), end: clockOf(g, b.end), title: b.title, why: b.why })), waiting: packed.unplaced.map(u => ({ row: u.rowId, title: u.title, why: u.why })) },
   }
 }
 
 // checkDraft(g, input, { from, lenient }) → { reason, steer, from, blocks, waiting, picks }, or throws with the one thing
 // wrong. input: { reason, steer?, blocks: [{ row, start, end, why }], waiting?: [{ row, why }], picks?: [row] } — times
-// HH:MM, 25:30 for half past one the next morning. A block is a row of the day, never one that happens in the room,
+// HH:MM on his clock, 25:30 for half past one the next morning. A block is a row of the day, never one that happens in the room,
 // never one the student took off, never one he has already put on the day; inside the window, before the hard end and its own
 // deadline, after `from`; on nothing the day holds and on none of his blocks. `lenient` (the packer's own draft) drops
 // a block that fails instead of refusing the whole.
@@ -346,11 +417,15 @@ export function checkDraft(g, input, { from = null, lenient = false } = {}) {
   const { candidates: byId, window } = weigh(g, day)
   const folded = new Map([...byId].map(([id, c]) => [quoteFold(id), c]))
   const candidates = { get: id => byId.get(id) ?? folded.get(quoteFold(id)) }
-  const fromMin = from == null ? null : toMin(from)
+  const fromMin = from == null ? null : minOf(g, from), shift = shiftOf(g)
   if (from != null && fromMin == null) throw new Error('from: HH:MM')
   const walls = busyOf(g, day).filter(b => !b.workable && ['class', 'walk', 'event', 'fixed', 'meal'].includes(b.kind))
   const stays = day.blocks.filter(b => b.by === 'student' || b.state === 'confirmed' || b.done).map(b => dressed(g, b))
   const blocks = [], seen = new Set()
+  // An away day (SPEC §20.117): what the student has on it and what Claude adds stay within the light day's blocks and minutes;
+  // only a to-do due that day may go past them.
+  const light = lightOf(g), open = stays.filter(b => !b.done && !rowDone(g, b.rowId))
+  const lightCount = () => open.length + blocks.length, lightMinutes = () => sumOf(open) + sumOf(blocks)
   for (const [i, b] of (Array.isArray(input.blocks) ? input.blocks : []).entries()) {
     try {
       if (!b || typeof b !== 'object') throw new Error('a block is { row, start, end, why }')
@@ -358,21 +433,30 @@ export function checkDraft(g, input, { from = null, lenient = false } = {}) {
       if (!c) throw new Error(`no row ${JSON.stringify(b.row ?? null)} on this day — the ids are in day brief → rows`)
       if (c.inClass) throw new Error(`"${c.title}" happens in the room: it is on the class block already, not a block of its own`)
       if (c.excluded === 'not today') throw new Error(`"${c.title}": the student took it off this day — never propose it here`)
-      const own = stays.find(x => x.rowId === c.rowId); if (own) throw new Error(`"${c.title}" is on the day already at ${span(own.start, own.end)}, where the student has it`)
-      const start = toMin(b.start), end = toMin(b.end)
+      const own = stays.find(x => x.rowId === c.rowId); if (own) throw new Error(`"${c.title}" is on the day already at ${saidSpan(g, own.start, own.end)}, where the student has it`)
+      const s0 = toMin(b.start), e0 = toMin(b.end), start = s0 == null ? null : s0 - shift, end = e0 == null ? null : e0 - shift
       if (start == null || end == null) throw new Error('start and end: HH:MM (25:30 for half past one the next morning)')
       if (end <= start) throw new Error('end must come after start')
       if (end - start < 10) throw new Error('a block is at least ten minutes')
-      if (start < window.start) throw new Error(`before the window opens at ${hm(window.start)}`)
-      if (end > window.hardEnd) throw new Error(`past the hard end at ${hm(window.hardEnd)} — nothing after 03:00`)
+      if (start < window.start) throw new Error(`before the window opens at ${said(g, window.start)}`)
+      if (end > window.hardEnd) throw new Error(`past the hard end at ${said(g, window.hardEnd)} — nothing after 03:00`)
       if (fromMin != null && start < fromMin) throw new Error(`before ${from}: draft only from then on`)
       const why = clipLine(b.why, 'why', 3, 160)
       const blk = { start, end }
-      const hit = walls.find(x => overlaps(x, blk)); if (hit) throw new Error(`overlaps ${hit.title} ${span(hit.start, hit.end)}${hit.kind === 'meal' ? ' — a meal' : hit.kind === 'walk' ? ' — the walk' : ''}`)
-      const his = stays.find(x => overlaps(x, blk)); if (his) throw new Error(`overlaps ${his.title} ${span(his.start, his.end)}, which the student has on the day`)
-      const mine = blocks.find(x => overlaps(x, blk)); if (mine) throw new Error(`overlaps your own block ${span(mine.start, mine.end)}`)
-      if (c.dueAt.days === 0 && c.dueAt.min != null && end > c.dueAt.min) throw new Error(`"${c.title}" is wanted before ${hm(c.dueAt.min)}${c.row.type === 'prep' ? ' — the walk to its class' : ''}`)
-      blocks.push({ rowId: c.rowId, start, end, why }); seen.add(c.rowId)
+      const hit = walls.find(x => overlaps(x, blk)); if (hit) throw new Error(`overlaps ${hit.title} ${saidSpan(g, hit.start, hit.end)}${hit.kind === 'meal' ? ' — a meal' : hit.kind === 'walk' ? ' — the walk' : ''}`)
+      const his = stays.find(x => overlaps(x, blk)); if (his) throw new Error(`overlaps ${his.title} ${saidSpan(g, his.start, his.end)}, which the student has on the day`)
+      const mine = blocks.find(x => overlaps(x, blk)); if (mine) throw new Error(`overlaps your own block ${saidSpan(g, mine.start, mine.end)}`)
+      if (c.dueAt.days === 0 && c.dueAt.min != null && end > c.dueAt.min) throw new Error(`"${c.title}" is wanted before ${said(g, c.dueAt.min)}${c.row.type === 'prep' ? ' — the walk to its class' : ''}`)
+      if (light && c.dueAt.days !== 0) {
+        const tag = `a light day (${light.title})`
+        // A first piece is for what can be split (SPEC §20.122); a quiz is never cut, it waits for a day with room.
+        if (!c.splittable && end - start < c.minutes) throw new Error(`${tag}: "${c.title}" cannot be cut (${c.minutes} min) — leave it waiting`)
+        if (end - start > light.maxBlock) throw new Error(`${tag}: a block is at most ${light.maxBlock} min — "${c.title}" runs ${end - start}`)
+        if (lightCount() >= light.maxBlocks) throw new Error(`${tag}: at most ${light.maxBlocks} block${light.maxBlocks === 1 ? '' : 's'} on the day${open.length ? `, the student's ${open.length} included` : ''} — leave the rest waiting`)
+        if (lightMinutes() + (end - start) > light.budget) throw new Error(`${tag}: at most ${light.budget} min of work on the day${open.length ? `, the student's included` : ''} — "${c.title}" would make it ${lightMinutes() + end - start}`)
+      }
+      // Shorter than its row, a block is a piece of the task: it keeps the row's minutes, so its tick is the piece's (§20.122).
+      blocks.push({ rowId: c.rowId, start, end, why, ...(c.splittable && end - start < c.minutes ? { of: c.minutes } : {}) }); seen.add(c.rowId)
     } catch (e) { if (lenient) continue; throw new Error(`block ${i + 1}: ${e.message}`) }
   }
   const waiting = []
@@ -394,10 +478,10 @@ export function checkDraft(g, input, { from = null, lenient = false } = {}) {
 }
 // The draft laid on the day: Claude's own drafts go, his new ones come in; what the student put down, confirmed or not, stays.
 export function applyDraft(g, day, checked, { by = 'claude', decision = null } = {}) {
-  const keep = day.blocks.filter(b => b.by !== 'claude')
-  const fresh = checked.blocks.map(b => dressed(g, { id: 'b-' + newId(), rowId: b.rowId, start: b.start, end: b.end, by: 'claude', state: 'draft', why: b.why }))
+  const keep = day.blocks.filter(b => b.by !== 'claude'), zone = shiftOf(g) ? { zone: g.clock.zone } : {}
+  const fresh = checked.blocks.map(b => dressed(g, { id: 'b-' + newId(), rowId: b.rowId, start: b.start, end: b.end, by: 'claude', state: 'draft', why: b.why, ...(b.of ? { of: b.of } : {}), ...zone }))
   const picks = checked.picks.length ? checked.picks : [...new Set([...fresh.map(b => b.rowId), ...checked.waiting.map(w => w.rowId)])]
-  return { ...day, blocks: [...keep, ...fresh].sort(byStart), draft: { by, at: localStamp(), decision, reason: checked.reason, steer: checked.steer, note: day.request?.note || null, from: checked.from, picks, waiting: checked.waiting }, request: null, updatedAt: localStamp() }
+  return { ...day, blocks: [...keep, ...fresh].sort(byStart), draft: { by, at: localStamp(), decision, reason: checked.reason, steer: checked.steer, note: day.request?.note || null, from: checked.from, picks, waiting: checked.waiting, ...zone }, request: null, updatedAt: localStamp() }
 }
 // The packer's arithmetic as a draft — the brain off, or a test: the same checks, a failing block dropped.
 export function packerDraft(g, { from = g.now } = {}) {
@@ -411,7 +495,7 @@ export async function proposeDay(root, brain, input, { date = todayIso(), from =
   const g = await gatherDay(root, { date, now: from })
   const checked = checkDraft(g, input, { from })
   const before = { day: g.file.days[date] ? stored(g.file.days[date]) : null, page: await fs.readFile(WORK_MD(root), 'utf8').catch(() => null) }
-  const d = decide(brain, { type: 'day', summary: `${date}${from ? ` from ${from}` : ''}: draft of ${checked.blocks.length} block(s), ${checked.waiting.length} waiting${checked.steer ? ` · ${checked.steer}` : ''}`, reason: checked.reason, undo: { date, before } })
+  const d = decide(brain, { type: 'day', summary: `${date}${from ? ` from ${from}${shiftOf(g) ? ` in ${g.clock.city}` : ''}` : ''}: draft of ${checked.blocks.length} block(s), ${checked.waiting.length} waiting${checked.steer ? ` · ${checked.steer}` : ''}`, reason: checked.reason, undo: { date, before } })
   const day = applyDraft(g, g.day, checked, { by: 'claude', decision: d.id })
   await writeDay(root, day, { g })
   return { day, decision: d, g }
@@ -422,24 +506,27 @@ const h = m => (m < 60 ? `${m} min` : `${Math.floor(m / 60)}h${m % 60 ? String(m
 // dayLines(view) → the day in the order it runs: classes with what happens in them, events, and every block with its
 // state — the page, the morning note and `day show` all read these.
 export function dayLines(v) {
-  const items = []
+  const items = [], span = (a, b) => saidSpan(v, a, b)
   for (const b of v.busy || []) {
-    if (b.kind === 'class') items.push({ start: b.start, line: `${span(b.start, b.end)} · ${b.title}${b.where ? ` · ${b.where}` : ''}${b.skipped ? ' · not going' : ''}${b.inside?.length ? ` · during it: ${b.inside.map(x => x.title).join('; ')}` : ''}` })
-    else if (b.kind === 'event' || b.kind === 'fixed') items.push({ start: b.start, line: `${span(b.start, b.end)} · ${b.title}${b.workable ? ' · workable' : ''}` })
+    if (b.kind === 'class') items.push({ start: b.start, line: `${span(b.start, b.end)} · ${b.title}${b.where ? ` · ${b.where}` : ''}${heldTest(b)}${b.skipped ? ' · not going' : ''}${b.inside?.length ? ` · during it: ${b.inside.map(x => x.title).join('; ')}` : ''}` })
+    else if (b.kind === 'event' || b.kind === 'fixed') items.push({ start: b.start, line: `${span(beganAt(b), b.end)} · ${b.title}${b.workable ? ' · workable' : ''}` })
   }
   for (const b of v.blocks || []) items.push({ start: b.start, line: `${span(b.start, b.end)} · ${b.course || '—'} · ${b.title} · ${b.end - b.start} min · ${b.done ? 'done' : b.state === 'confirmed' ? 'confirmed' : b.by === 'claude' ? 'draft (Claude)' : 'draft (yours)'}` })
   return items.sort((a, b) => a.start - b.start).map(x => x.line)
 }
+// Whose clock the day's hours are on, when it is not Toronto's: "Paris time".
+export const clockLine = v => (shiftOf(v) ? `${v.clock.city} time` : null)
+const stampHour = (v, at) => { const t = String(at).slice(11, 16); return shiftOf(v) && toMin(t) != null ? said(v, toMin(t)) : t }
 export function statusLine(v) {
   const drafts = (v.blocks || []).filter(b => b.state === 'draft' && !b.done).length, conf = (v.blocks || []).filter(b => b.state === 'confirmed').length
-  if (!v.blocks?.length) return v.draft ? `Claude drafted nothing to place${v.draft.at ? ` at ${String(v.draft.at).slice(11, 16)}` : ''}` : 'Nothing planned yet'
-  if (!drafts) return `Confirmed${v.confirmedAt ? ` at ${String(v.confirmedAt).slice(11, 16)}` : ''} · ${conf} block${conf === 1 ? '' : 's'}`
+  if (!v.blocks?.length) return v.draft ? `Claude drafted nothing to place${v.draft.at ? ` at ${stampHour(v, v.draft.at)}` : ''}` : 'Nothing planned yet'
+  if (!drafts) return `Confirmed${v.confirmedAt ? ` at ${stampHour(v, v.confirmedAt)}` : ''} · ${conf} block${conf === 1 ? '' : 's'}`
   return `Draft — ${drafts} block${drafts === 1 ? '' : 's'} to confirm in Slate${conf ? ` · ${conf} confirmed` : ''}`
 }
 export function renderWorkPage(v, { today = todayIso(), head = '## ' } = {}) {
   const rel = v.date === today ? 'today' : v.date === addDays(today, 1) ? 'tomorrow' : v.date < today ? 'past' : null
   const planned = (v.blocks || []).filter(b => !b.done).reduce((n, b) => n + b.end - b.start, 0)
-  const lines = [`${head}${weekdayOf(v.date)} ${shortIso(v.date)}${rel ? ` — ${rel}` : ''}`, '', `_${statusLine(v)}${planned ? ` · ${h(planned)} of work` : ''}._${v.draft?.steer ? `\n\n> ${v.draft.steer}` : ''}`, '']
+  const lines = [`${head}${weekdayOf(v.date)} ${shortIso(v.date)}${rel ? ` — ${rel}` : ''}`, '', `_${statusLine(v)}${planned ? ` · ${h(planned)} of work` : ''}${v.away ? ` · light day: ${v.away.title}` : ''}${clockLine(v) ? ` · ${clockLine(v)}` : ''}._${v.draft?.steer ? `\n\n> ${v.draft.steer}` : ''}`, '']
   const day = dayLines(v)
   lines.push(...(day.length ? day.map(l => `- ${l}`) : ['- Nothing on this day.']))
   return lines.join('\n') + '\n'
@@ -450,7 +537,7 @@ export async function renderWorkPages(root, file, { today = todayIso(), g = null
   const parts = []
   for (const d of dates) {
     const gd = g && g.date === d ? g : await gatherDay(root, { date: d }).catch(() => null)
-    parts.push(renderWorkPage(gd ? viewDay(gd, file.days[d]) : { ...file.days[d], busy: [] }, { today }))
+    parts.push(renderWorkPage(gd ? viewDay(gd, file.days[d]) : { ...file.days[d], busy: [], clock: clockOn(d) }, { today }))
   }
   return `# Today's work\n\n_Read, do not edit — the app is where you move and confirm things._\n\n${parts.length ? parts.join('\n') : '_No day stands yet._\n'}`
 }

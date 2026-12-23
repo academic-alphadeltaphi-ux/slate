@@ -1,6 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api.js'
-import { computeLayout, pageExtent, reorderBlocks, maxZ, minZ, FIRST, FLOW_X, MAX_AUTO_W, autoWidth, isDoc, MIN_W, DEFAULT_W, ANNOTATION_TYPES, OVERLAY_TYPES, elementKind, inlineKind, snapRule } from '../layout.js'
+import { computeLayout, pageExtent, reorderBlocks, maxZ, minZ, FIRST, FLOW_X, MAX_AUTO_W, autoWidth, isDoc, MIN_W, DEFAULT_W, ANNOTATION_TYPES, OVERLAY_TYPES, elementKind, inlineKind, snapRule, RULE } from '../layout.js'
 import { buildExtensions } from '../editor/extensions.js'
 import { createRenderer } from '../editor/markdown.js'
 import { newId } from '../editor/ids.js'
@@ -15,19 +15,27 @@ import { Icon } from './Icons.jsx'
 import Tools, { stepZoom, ZOOM_MIN, ZOOM_MAX, createPenStore } from './Tools.jsx'
 import { useDialog } from './Dialog.jsx'
 import { useGoTo } from './useGoTo.js'
-import { compactPoint, hitStroke, eraseStrokePartial, newStrokeId, inkBounds, strokePath, INK_SIZES, ERASER_SIZES, defaultInkColor, inkColorMap } from '../ink.js'
+import { compactPoint, hitStroke, eraseStrokePartial, newStrokeId, inkBounds, strokePath, INK_SIZES, ERASER_SIZES, defaultInkColor, inkColorMap, isWriting, shapePoints, snapBar, barPoints, straighten } from '../ink.js'
 import { hitInkAt, inkMenuItems, textBlockFromInk, penBox } from '../hwr.js'
 import InkTextCard from './InkText.jsx'
 import { openAsk } from '../ask.js'
 import { THIS as ED } from '../edition.js'
+import { fmtToronto } from '../toronto.js'
 // the student's own copy clips what is on screen, handwriting alone included, and checks work (SPEC §20.71); the brothers' keep §20.30.
 const FULL_CLIP = ED.key === 'full'
+// the student's own copy draws shapes, highlights with a square tip, copies and pastes handwriting and puts what + adds where he
+// is looking (SPEC §20.82); the brothers' keep the round highlighter and the rest as it was until he says otherwise.
+const FULL_INK = ED.key === 'full'
 import { start as startDictation, supported as dictationSupported, joinPhrase } from '../dictate.js'
 
 const ls = { get: (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d } catch { return d } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch { } } }
 const INK_SAVE_MS = 1500   // a stroke's save waits this long for the pen to pause (scheduleLayout)
 const INK_COLORS_UI = ['#1d1d1f', '#f2f2f7', '#2563eb', '#e11d48', '#16a34a', '#ea580c', '#7c3aed', '#ffd60a']
 const isTyping = () => { const a = document.activeElement; return !!a && (['INPUT', 'TEXTAREA', 'SELECT'].includes(a.tagName) || a.isContentEditable) }
+// Copied handwriting (⌘C/⌘X on a lasso selection, SPEC §20.82), in page coordinates. One for the whole window, so a copy
+// on one page pastes on any other: switching pages remounts the canvas, and the clipboard outlives it.
+let inkClipboard = null
+const HOLD_MS = 500, HOLD_SLOP = 3, HOLD_MIN = 40   // hold to snap a highlight: still this long (ms), within this (screen px), over this across (page px)
 
 // The page: an edge-less surface of flowed and pinned elements. SPEC.md §5, §7, §8.
 // `active`: the pane that owns the keyboard (SPEC §20.10); an inactive pane still saves on ⌘S. `goTo`: a search target
@@ -48,11 +56,13 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
   const [resizing, setResizing] = useState(null)
   const [conflict, setConflict] = useState(null)
   const [elMenu, setElMenu] = useState(null)
-  const [tool, setTool] = useState(() => ({ mode: 'select', color: defaultInkColor(), size: INK_SIZES[2], eraser: 'stroke', eraserSize: ERASER_SIZES[1] }))
+  const [tool, setTool] = useState(() => ({ mode: 'select', color: defaultInkColor(), size: INK_SIZES[2], eraser: 'stroke', eraserSize: ERASER_SIZES[1], shape: 'line' }))
   // Writing never sets state per pen movement: each one re-rendered the whole page, and on a page with 2,963 strokes a
   // frame took 80–950 ms, so the ink trailed the pen further the more was written. The live stroke, the pen readout and
   // the eraser ring are written to the DOM directly; state changes only when the stroke starts, ends or leaves the page.
-  const livePath = useRef(null), eraserRing = useRef(null), extentRef = useRef(null)
+  const livePath = useRef(null), liveHl = useRef(null), eraserRing = useRef(null), extentRef = useRef(null)
+  const lastPtr = useRef(null)    // where the pointer last was over the page (client px), for ⌘V; null once it leaves
+  const keyActs = useRef({})      // the canvas's current copy and paste, for the keyboard handler below (its effect keeps old closures)
   const penStore = useMemo(createPenStore, [])
   const [grow, setGrow] = useState(null)        // the page under a stroke that runs past its edge, until the pen lifts
   const [lasso, setLasso] = useState(null)      // the live lasso polygon, page coordinates
@@ -83,7 +93,9 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
   const hist = useRef({ undo: [], redo: [] })
   const canvasRef = useRef(null), pageRef = useRef(null)
   const firstIdRef = useRef(null), handlers = useRef({})
-  toolRef.current = tool; focusedRef.current = focused; zoomRef.current = zoom
+  // zoomRef is the zoom on screen, not a mirror of `zoom`: a pinch writes it, and the page, at every wheel event, and React
+  // is told once the pinch settles (zoomTo below, SPEC §20.85). Everything that measures the page reads zoomRef.
+  toolRef.current = tool; focusedRef.current = focused
   const updateBlocks = next => { blocksRef.current = typeof next === 'function' ? next(blocksRef.current) : next; setBlocks(blocksRef.current) }
   const updateLayout = next => { layoutRef.current = typeof next === 'function' ? next(layoutRef.current) : next; setLayout(layoutRef.current) }
   useEffect(() => { ls.set('slate.zoom', zoom) }, [zoom])
@@ -123,12 +135,19 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
   const { pos, content } = useMemo(() => computeLayout(blocks, effectiveLayout, sizes, canvasW / zoom, doc), [blocks, effectiveLayout, sizes, canvasW, zoom, doc])
   posRef.current = pos; sizesRef.current = sizes; contentRef.current = content
   const located = useGoTo(goTo, { canvasRef, pageRef, zoomRef, sizes, layout, pos })
-  const extent = useMemo(() => {
+  // What the page holds does not depend on the zoom; the paper past it does, because it is most of a viewport.
+  const held = useMemo(() => {
     const ink = inkBounds(layout.elements, pos)
     let w = Math.max(content.w, ink.w), h = Math.max(content.h, ink.h)
     if (grow) { w = Math.max(w, grow.w); h = Math.max(h, grow.h) }
-    return pageExtent({ w, h }, canvasW / zoom, canvasH / zoom, doc)
-  }, [content, layout, pos, grow, canvasW, canvasH, zoom, doc])
+    return { w, h }
+  }, [content, layout, pos, grow])
+  const extentAt = z => pageExtent(held, canvasW / z, canvasH / z, doc)
+  const extentAtRef = useRef(extentAt); extentAtRef.current = extentAt
+  // The page is drawn at the zoom on screen, so a render in the middle of a pinch (a save finishing, a size measured)
+  // draws what the pinch has already put there instead of snapping it back.
+  const shown = zoomRef.current
+  const extent = useMemo(() => extentAt(shown), [held, canvasW, canvasH, shown, doc])
   extentRef.current = extent
 
   // ---- history: every canvas action except typing (TipTap has its own undo) ---------------------
@@ -169,7 +188,7 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
       if (st.version !== st.saved && !conflictRef.current) savePage()
     }
   }, [page.path, onStatus])
-  const addFilesRef = useRef(null)
+  const addFilesRef = useRef(null), addSpotRef = useRef(() => [])
   const recogniseRef = useRef(() => Promise.resolve())
   const saveLayout = useCallback(async () => {
     clearTimeout(timers.current.layout)
@@ -219,7 +238,7 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
   // the schedulers so nothing is in its temporal dead zone; saves go through the refs so the deps stay [page.path].
   useImperativeHandle(ref, () => ({
     async patchFrontmatter(patch) { await savePageRef.current(); const r = await api.frontmatter(page.path, patch); hashRef.current = r.hash; return r },
-    addFiles: files => addFilesRef.current(files),
+    addFiles: files => addFilesRef.current(files, ...(FULL_INK ? addSpotRef.current() : [])),
     // One new text container through the page's own hash-checked save; ⌘Z removes it. `below: true` pins it one rule
     // under the page's content (ask's Save as note); `after: <id>` pins it under a pinned block or inserts it next in
     // file order; otherwise it flows at the end. Returns the new id.
@@ -279,7 +298,7 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
       const cur = new Map(blocksRef.current.map(b => [b.id || FIRST, b.md]))
       const lost = stashed.filter(b => String(b.md || '').trim() && cur.get(b.id || FIRST) !== b.md).map(b => b.md)
       if (lost.length) {
-        const when = new Date(st.page.at || Date.now()).toLocaleString('en-CA', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+        const when = fmtToronto(st.page.at || Date.now(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
         appendBlockRef.current(`> **Recovered** — written ${when} but not saved (the page had changed on disk). Keep what you need and delete the rest.\n\n${lost.join('\n\n')}`)
       }
     }
@@ -292,10 +311,17 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
       const mod = e.metaKey || e.ctrlKey
       if (!activeRef.current) { if (mod && e.key === 's') { e.preventDefault(); savePage(); saveLayout() } return }   // an inactive pane only saves
       if (mod && e.key === 's') { e.preventDefault(); savePage(); saveLayout(); return }
-      if (mod && (e.key === '=' || e.key === '+')) { e.preventDefault(); setZoom(z => stepZoom(z, 1)); return }
-      if (mod && e.key === '-') { e.preventDefault(); setZoom(z => stepZoom(z, -1)); return }
-      if (mod && e.key === '0') { e.preventDefault(); setZoom(1); return }
+      if (mod && (e.key === '=' || e.key === '+')) { e.preventDefault(); zoomTo(stepZoom(zoomRef.current, 1)); return }
+      if (mod && e.key === '-') { e.preventDefault(); zoomTo(stepZoom(zoomRef.current, -1)); return }
+      if (mod && e.key === '0') { e.preventDefault(); zoomTo(1); return }
       if (mod && e.key.toLowerCase() === 'z' && !focusedRef.current && !isTyping()) { e.preventDefault(); e.shiftKey ? redo() : undo(); return }
+      // Handwriting copies and pastes like anything else (SPEC §20.82): ⌘C/⌘X on a lasso selection, ⌘V where the pointer is.
+      // Typing in a box keeps the editor's own; outside one, the canvas had no paste at all.
+      if (FULL_INK && mod && !e.shiftKey && !e.altKey && !isTyping()) {
+        const k = e.key.toLowerCase()
+        if ((k === 'c' || k === 'x') && selRef.current) { e.preventDefault(); if (keyActs.current.copy() && k === 'x') deleteSelection(); return }
+        if (k === 'v' && inkClipboard) { e.preventDefault(); keyActs.current.paste(); return }
+      }
       if (mod || e.altKey || isTyping()) return
       const k = e.key.toLowerCase()
       if (k === 'escape' && inkText) { setInkText(null); return }
@@ -307,25 +333,49 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
       else if (k === 'p' || k === 'd') setTool(t => ({ ...t, mode: t.mode === 'pen' ? 'select' : 'pen' }))
       else if (k === 'h') setTool(t => ({ ...t, mode: t.mode === 'highlighter' ? 'select' : 'highlighter' }))
       else if (k === 'e') setTool(t => ({ ...t, mode: t.mode === 'eraser' ? 'select' : 'eraser' }))
+      else if (k === 's' && FULL_INK) setTool(t => ({ ...t, mode: t.mode === 'shape' ? 'select' : 'shape' }))
     }
     window.addEventListener('keydown', h); return () => window.removeEventListener('keydown', h)
   }, [savePage, saveLayout, inkText])
-  // Pinch (ctrl+wheel) zooms the page around the cursor, not the browser: the page point under
-  // the cursor is put back under it after the zoom. The scaler's offset inside the canvas (the
-  // top bar spacer) does not scale, so it is added back separately.
+  // ---- zoom (SPEC §20.85) ---------------------------------------------------------------------
+  // The page at zoom z, written straight to the DOM: the numbers React draws once the zoom settles, so its commit
+  // changes nothing on screen.
+  const paintZoom = z => {
+    const page = pageRef.current, sc = page?.parentElement; if (!sc) return
+    const x = extentAtRef.current(z)
+    sc.style.width = x.w * z + 'px'; sc.style.height = x.h * z + 'px'
+    page.style.width = x.w + 'px'; page.style.height = x.h + 'px'; page.style.transform = `scale(${z})`
+    extentRef.current = x
+  }
+  // The one way the zoom changes. The page point at `at` (client px) stays where it is on screen: a pinch keeps the
+  // point under the cursor, ⌘+ ⌘− ⌘0 and the pill's buttons the centre of the view. The scale, the paper's size and the
+  // scroll are all set now, in this call. The scroll used to wait for a requestAnimationFrame while zoomRef moved at
+  // once, and a trackpad sends wheels faster than frames: the second wheel of a frame measured the page at a zoom it did
+  // not have yet, and on a 122-page guide every pinch threw the view pages up. React hears of the new zoom `settle` ms
+  // after the last call (the pill's percentage, the counter-scaled toolbars), so a pinch never re-renders the page.
+  const zoomTo = (next, at = null, settle = 0) => {
+    const el = canvasRef.current, page = pageRef.current; if (!el || !page) return
+    const z0 = zoomRef.current, z1 = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, next))
+    if (z1 !== z0) {
+      const r = el.getBoundingClientRect(), pr = page.getBoundingClientRect()
+      const cx = at ? at.x : r.left + el.clientWidth / 2, cy = at ? at.y : r.top + el.clientHeight / 2
+      const px = (cx - pr.left) / z0, py = (cy - pr.top) / z0
+      zoomRef.current = z1; paintZoom(z1)
+      // The scaler's offset in the canvas (the top bar's spacer, a document's centring) does not scale; read after the resize.
+      const sc = page.parentElement
+      el.scrollLeft = sc.offsetLeft + px * z1 - (cx - r.left); el.scrollTop = sc.offsetTop + py * z1 - (cy - r.top)
+    }
+    clearTimeout(timers.current.zoom); timers.current.zoom = setTimeout(() => setZoom(zoomRef.current), settle)
+  }
+  // Pinch (ctrl+wheel) zooms the page, not the browser. Only refs are touched, so the first render's zoomTo serves.
   useEffect(() => {
     const el = canvasRef.current; if (!el) return
     const onWheel = e => {
       if (!e.ctrlKey && !e.metaKey) return
       e.preventDefault()
-      const z0 = zoomRef.current, z1 = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, z0 * Math.exp(-e.deltaY * 0.01)))
-      if (z1 === z0) return
-      const r = el.getBoundingClientRect(), pr = pageRef.current.getBoundingClientRect(), sc = pageRef.current.parentElement
-      const px = (e.clientX - pr.left) / z0, py = (e.clientY - pr.top) / z0
-      zoomRef.current = z1; setZoom(z1)
-      requestAnimationFrame(() => { el.scrollLeft = sc.offsetLeft + px * z1 - (e.clientX - r.left); el.scrollTop = sc.offsetTop + py * z1 - (e.clientY - r.top) })
+      zoomTo(zoomRef.current * Math.exp(-e.deltaY * 0.01), { x: e.clientX, y: e.clientY }, 150)
     }
-    el.addEventListener('wheel', onWheel, { passive: false }); return () => el.removeEventListener('wheel', onWheel)
+    el.addEventListener('wheel', onWheel, { passive: false }); return () => { el.removeEventListener('wheel', onWheel); clearTimeout(timers.current.zoom) }
   }, [])
 
   // ---- external changes (Claude, Obsidian, a terminal) ------------------------------------
@@ -530,23 +580,26 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
   }
   // The stroke being drawn, straight into the ink layer's live <path>: the same outline as before (strokePath, live),
   // with no React render. `style` is set once per stroke, the outline at every movement; no stroke clears it.
+  // A square-nib highlight goes into the highlight layer's own live path, so it never stacks on the marks under it.
   const drawLive = (style = false) => {
-    const st = inkRef.current, el = livePath.current
+    const st = inkRef.current, s = st?.stroke
+    if (!s) { livePath.current?.removeAttribute('d'); liveHl.current?.removeAttribute('d'); return }
+    const el = s.nib ? liveHl.current : livePath.current
     if (!el) return
-    if (!st?.stroke) { el.removeAttribute('d'); return }
-    const s = st.stroke, p = strokePath(s, { offset: st.scope.offset, live: true })
+    const p = strokePath(s, { offset: st.scope.offset, live: true })
     if (style) {
       const color = colorMap[s.color] || s.color
-      el.setAttribute('class', s.tool)
+      el.setAttribute('class', s.nib ? 'hl' : s.tool)
       if (p.fill) { el.setAttribute('fill', color); for (const a of ['stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin']) el.removeAttribute(a) }
-      else { el.setAttribute('fill', 'none'); el.setAttribute('stroke', color); el.setAttribute('stroke-width', p.strokeWidth); el.setAttribute('stroke-linecap', 'butt'); el.setAttribute('stroke-linejoin', 'round') }
+      else { el.setAttribute('fill', 'none'); el.setAttribute('stroke', color); el.setAttribute('stroke-width', p.strokeWidth); el.setAttribute('stroke-linecap', p.cap); el.setAttribute('stroke-linejoin', p.join) }
     }
     el.setAttribute('d', p.d)
   }
   // The page used to grow under every live point; now it is told only when the pen crosses its edge, which pageExtent's
-  // margin makes rare. A document's width never followed the ink, so only its height is watched.
-  const growUnderPen = st => {
-    const l = st.stroke.points[st.stroke.points.length - 1], ex = extentRef.current; if (!l || !ex) return
+  // margin makes rare. A document's width never followed the ink, so only its height is watched. A shape passes the pen's
+  // page point: its last point is a corner, not where the pen is.
+  const growUnderPen = (st, at) => {
+    const l = at ? [at.x - st.scope.offset.x, at.y - st.scope.offset.y] : st.stroke.points[st.stroke.points.length - 1], ex = extentRef.current; if (!l || !ex) return
     const x = st.scope.offset.x + l[0] + 20, y = st.scope.offset.y + l[1] + 20
     if (y > ex.h || (!doc && x > ex.w)) setGrow(g => ({ w: Math.max(g?.w || 0, x), h: Math.max(g?.h || 0, y) }))
   }
@@ -573,13 +626,68 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
     const host = e.target.closest('.el[data-kind="pdf"], .el[data-kind="image"]')
     const hp = host ? pos.get(host.dataset.id) : null
     const scope = hp ? { parent: host.dataset.id, offset: { x: hp.x, y: hp.y }, parentW: typeof hp.w === 'number' ? hp.w : null } : { parent: null, offset: { x: 0, y: 0 }, parentW: null }
+    // A shape is dragged from where the pen went down (SPEC §20.82); like writing, it rides on the document under it.
+    if (t.mode === 'shape' && FULL_INK) {
+      const a = { x: pt.x - scope.offset.x, y: pt.y - scope.offset.y }
+      inkRef.current = { scope, a, stroke: { id: newStrokeId(), tool: 'pen', shape: t.shape, color: t.color, width: t.size, pen: isPen, points: shapePoints(t.shape, a, a, { width: t.size }) } }
+      drawLive(true)
+      return
+    }
     const mode = t.mode === 'highlighter' ? 'highlighter' : 'pen'
-    const stroke = { id: newStrokeId(), tool: mode, color: t.color, width: t.size, pen: isPen, points: [] }
+    const stroke = { id: newStrokeId(), tool: mode, ...(mode === 'highlighter' && FULL_INK ? { nib: 'square' } : {}), color: t.color, width: t.size, pen: isPen, points: [] }
     inkRef.current = { scope, stroke, t0: (e.nativeEvent || e).timeStamp }
     addInkPoints(e)
     drawLive(true)
+    if (stroke.nib) holdFrom(inkRef.current, e)
+  }
+  // A shape follows the pen until it lifts; Shift makes it a square, a circle or a 45° line.
+  const moveShape = (st, e) => {
+    const pt = pagePoint(e)
+    st.b = { x: pt.x - st.scope.offset.x, y: pt.y - st.scope.offset.y }
+    st.stroke.points = shapePoints(st.stroke.shape, st.a, st.b, { shift: e.shiftKey, width: st.stroke.width })
+    drawLive(); growUnderPen(st, pt)
+  }
+  // Hold to snap, the highlighter only (SPEC §20.82): kept still for HOLD_MS, a pass over HOLD_MIN across becomes one
+  // straight bar along its length; until the pen lifts, the bar's free end follows it, levelled within 8°. A timer, not
+  // the move events: a pen held still sends none. The pen itself never snaps — resting it at the end of a letter would.
+  const holdFrom = (st, e) => {
+    clearTimeout(st.hold)
+    st.still = { x: e.clientX, y: e.clientY }
+    st.hold = setTimeout(() => snapHeld(st), HOLD_MS)
+  }
+  const snapHeld = st => {
+    if (inkRef.current !== st || st.snap) return
+    const pts = st.stroke.points; if (!pts.length) return
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity
+    for (const p of pts) { if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1] }
+    if (Math.max(x1 - x0, y1 - y0) < HOLD_MIN) return
+    const l = pts[pts.length - 1]
+    st.snap = { ...snapBar(pts, { x: l[0], y: l[1] }), moved: false }
+    st.stroke.points = barPoints(st.snap.anchor, st.snap.free)
+    drawLive()
+  }
+  const followSnap = (st, e) => {
+    if (!st.snap.moved && Math.hypot(e.clientX - st.still.x, e.clientY - st.still.y) <= HOLD_SLOP) return
+    const pt = pagePoint(e)
+    st.snap.moved = true
+    st.snap.free = straighten(st.snap.anchor, { x: pt.x - st.scope.offset.x, y: pt.y - st.scope.offset.y })
+    st.stroke.points = barPoints(st.snap.anchor, st.snap.free)
+    drawLive(); growUnderPen(st)
+  }
+  // New strokes go into the ink element of their scope — the page, or a document at its current width — made if need
+  // be. Returns that element's id.
+  const addStrokes = (scope, strokes) => {
+    let id = null
+    updateLayout(cur => {
+      const idx = cur.elements.findIndex(el => el.type === 'ink' && (el.parent || null) === scope.parent && (el.parentW || null) === scope.parentW)
+      if (idx >= 0) { const el = cur.elements[idx]; id = el.id; const elements = cur.elements.slice(); elements[idx] = { ...el, strokes: [...el.strokes, ...strokes] }; return { ...cur, elements } }
+      id = newId()
+      return { ...cur, elements: [...cur.elements, { id, type: 'ink', ...(scope.parent ? { parent: scope.parent, parentW: scope.parentW } : {}), strokes }] }
+    })
+    return id
   }
   const onInkMove = e => {
+    lastPtr.current = { x: e.clientX, y: e.clientY }
     if (e.pointerType === 'pen') penStore.set(`pen · ${e.pressure.toFixed(2)}${e.tiltX || e.tiltY ? ` · ${e.tiltX}°/${e.tiltY}°` : ''}`)
     else if (toolRef.current.mode !== 'select' && e.buttons) penStore.set(`${e.pointerType} · no pressure`)
     if (toolRef.current.mode === 'eraser') moveEraser(pagePoint(e))
@@ -587,8 +695,11 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
     if (st.lasso) { const pt = pagePoint(e); const l = st.pts[st.pts.length - 1]; if (Math.hypot(pt.x - l[0], pt.y - l[1]) > 2) { st.pts.push([pt.x, pt.y]); setLasso(st.pts.slice()) } return }
     if (st.clip) { setClip(rectOf(st.start, pagePoint(e))); return }
     if (st.eraser) { if (e.buttons) { const pt = pagePoint(e); eraseAt(pt.x, pt.y) } return }
+    if (st.a) { moveShape(st, e); return }
+    if (st.snap) { followSnap(st, e); return }
     addInkPoints(e)
     drawLive(); growUnderPen(st)
+    if (st.stroke.nib && Math.hypot(e.clientX - st.still.x, e.clientY - st.still.y) > HOLD_SLOP) holdFrom(st, e)
   }
   const onInkUp = e => {
     const st = inkRef.current; if (!st) return
@@ -597,15 +708,15 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
     if (st.lasso) { setLasso(null); setSel(selectByPolygon(st.pts)); return }
     if (st.clip) { const r = rectOf(st.start, pagePoint(e)); setClip(null); if (r.w >= 4 && r.h >= 4) makeClip(r); else setTool(t => ({ ...t, mode: 'select' })); return }
     if (st.eraser) { scheduleRecognise(); return }      // erasing changes the ink too, so its text is stale as well
-    addInkPoints(e); drawLive(); setGrow(null)
+    clearTimeout(st.hold)
+    if (st.a) moveShape(st, e)                           // where the pen lifted
+    else addInkPoints(e)
+    drawLive(); setGrow(null)
+    if (st.a && (!st.b || Math.hypot(st.b.x - st.a.x, st.b.y - st.a.y) < 3)) return   // a tap with the shape tool draws nothing
     const stroke = st.stroke
     if (stroke.points.length === 1) stroke.points.push(stroke.points[0].slice())
     commit()
-    updateLayout(cur => {
-      const idx = cur.elements.findIndex(el => el.type === 'ink' && (el.parent || null) === st.scope.parent && (el.parentW || null) === st.scope.parentW)
-      if (idx >= 0) { const el = cur.elements[idx]; const elements = cur.elements.slice(); elements[idx] = { ...el, strokes: [...el.strokes, stroke] }; return { ...cur, elements } }
-      return { ...cur, elements: [...cur.elements, { id: newId(), type: 'ink', ...(st.scope.parent ? { parent: st.scope.parent, parentW: st.scope.parentW } : {}), strokes: [stroke] }] }
-    })
+    addStrokes(st.scope, [stroke])
     scheduleLayout(INK_SAVE_MS); scheduleRecognise()
   }
   // ---- lasso: select handwriting, then move, resize, recolour or delete it (OneNote-style) ------------
@@ -615,7 +726,7 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
   // the reply's layoutHash is adopted (the write was the server's own, the watcher does not echo it) and the text
   // fields are merged into the elements with no version bump, since disk already has them. Layout saves and the
   // unmount save wait on hwrRef while this runs.
-  const allInkIds = () => layoutRef.current.elements.filter(e => e.type === 'ink' && e.strokes?.some(s => s.tool !== 'highlighter' && s.points?.length)).map(e => e.id)
+  const allInkIds = () => layoutRef.current.elements.filter(e => e.type === 'ink' && e.strokes?.some(isWriting)).map(e => e.id)
   const recognise = (ids, { quiet = false } = {}) => {
     ids = [...new Set(ids)].filter(id => layoutRef.current.elements.some(e => e.id === id && e.type === 'ink'))
     if (!ids.length) return Promise.resolve()
@@ -731,6 +842,38 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
     updateLayout(l => ({ ...l, elements: l.elements.map(el => (el.type === 'ink' ? { ...el, strokes: el.strokes.filter(s => !cur.keys.has(el.id + ':' + s.id)) } : el)).filter(el => el.type !== 'ink' || el.strokes.length) }))
     scheduleLayout(); setSel(null)
   }
+  // ---- copy and paste handwriting (SPEC §20.82) ------------------------------------------------------------------
+  // ⌘C keeps the selected strokes in page coordinates (ink on a document at the document's current scale). ⌘V sets
+  // them down with their top-left under the pointer — the middle of the view when the pointer is not over the page — on
+  // whatever document is there, as writing would be, and selects them so they can be dragged on at once. One ⌘Z.
+  const copySelection = () => {
+    const cur = selRef.current; if (!cur?.box) return false
+    const strokes = []
+    for (const el of layoutRef.current.elements) {
+      if (el.type !== 'ink') continue; const f = inkFrame(el); if (!f) continue
+      for (const s of el.strokes) if (cur.keys.has(el.id + ':' + s.id)) strokes.push({ ...s, width: s.width * f.k, points: s.points.map(p => [p[0] * f.k + f.off.x, p[1] * f.k + f.off.y, p[2], p[3]]) })
+    }
+    if (!strokes.length) return false
+    inkClipboard = { strokes, box: { ...cur.box } }
+    return true
+  }
+  const pasteInk = () => {
+    const clip = inkClipboard, c = canvasRef.current?.getBoundingClientRect(); if (!clip || !c) return
+    const lp = lastPtr.current, over = lp && lp.x >= c.left && lp.x <= c.right && lp.y >= c.top && lp.y <= c.bottom
+    const cx = over ? lp.x : c.left + c.width / 2, cy = over ? lp.y : c.top + c.height / 2, at = pagePoint({ clientX: cx, clientY: cy })
+    const host = document.elementsFromPoint(cx, cy).find(n => pageRef.current?.contains(n) && n.matches('.el[data-kind="pdf"]:not(.collapsed), .el[data-kind="image"]:not(.collapsed)'))
+    const hp = host ? pos.get(host.dataset.id) : null
+    const scope = hp ? { parent: host.dataset.id, offset: { x: hp.x, y: hp.y }, parentW: typeof hp.w === 'number' ? hp.w : null } : { parent: null, offset: { x: 0, y: 0 }, parentW: null }
+    const dx = at.x - clip.box.x - scope.offset.x, dy = at.y - clip.box.y - scope.offset.y, r = v => Math.round(v * 10) / 10
+    const strokes = clip.strokes.map(s => ({ ...s, id: newStrokeId(), width: Math.round(s.width * 100) / 100, points: s.points.map(p => [r(p[0] + dx), r(p[1] + dy), p[2], p[3]]) }))
+    if (focusedRef.current) { setFocused(null); setEditor(null); savePage() }
+    commit()
+    const id = addStrokes(scope, strokes)
+    scheduleLayout(INK_SAVE_MS); scheduleRecognise()
+    const keys = new Set(strokes.map(s => id + ':' + s.id))
+    setTool(t => (t.mode === 'lasso' ? t : { ...t, mode: 'lasso' })); setSel({ keys, box: boxOf(keys) })
+  }
+  keyActs.current = { copy: copySelection, paste: pasteInk }
   const startSelMove = e => {
     if (e.target.closest('.sel-handle, .sel-bar')) return
     e.preventDefault(); e.stopPropagation()
@@ -815,7 +958,7 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
       if (ink && ink.querySelector('path:not([data-live])')) {
         const svg = ink.cloneNode(true)
         svg.setAttribute('viewBox', `${rect.x} ${rect.y} ${rect.w} ${rect.h}`); svg.setAttribute('width', out.width); svg.setAttribute('height', out.height); svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
-        const style = document.createElementNS('http://www.w3.org/2000/svg', 'style'); style.textContent = 'path.highlighter{opacity:.45;mix-blend-mode:multiply}'; svg.prepend(style)
+        const style = document.createElementNS('http://www.w3.org/2000/svg', 'style'); style.textContent = 'path.highlighter,g.hl-layer{opacity:.45;mix-blend-mode:multiply}'; svg.prepend(style)
         const xml = new XMLSerializer().serializeToString(svg).replaceAll('#f2f2f7', '#1d1d1f')
         await new Promise(res => { const im = new Image(); im.onload = () => { ctx.drawImage(im, 0, 0); res() }; im.onerror = res; im.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml) })
       }
@@ -973,7 +1116,8 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
     }
     return modes
   }
-  const addFiles = async (files, at) => {
+  // `after`: on a document page, the id the first file flows after (the next ones follow it, in order).
+  const addFiles = async (files, at, { after } = {}) => {
     files = [...files]; if (!files.length) return
     const modes = await askModes(files); if (!modes) return
     let x = at ? Math.max(0, Math.round(at.x)) : 0, y = at ? Math.max(0, snapRule(at.y)) : 0
@@ -983,14 +1127,32 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
         onStatus('uploading')
         const a = await api.upload(page.path, f)
         const card = isPdfFile(f) ? modes.pdf === 'card' : a.kind === 'media' ? modes.media === 'card' : false
-        const el = { id: newId(), type: a.kind, src: a.src, size: a.size, ...(card ? { display: 'card' } : {}) }
+        const el = { id: newId(), type: a.kind, src: a.src, size: a.size, ...(card ? { display: 'card' } : {}), ...(after && !at ? { flowAfter: after } : {}) }
         updateLayout(cur => ({ ...cur, elements: [...cur.elements, { ...el, ...(at ? { x, y, w: DEFAULT_W[elementKind(el)] || 360 } : {}), z: maxZ(cur) + 1 }] }))
         if (at) { x += 24; y += 24 }
+        if (after) after = el.id
       } catch (err) { console.error(err); onStatus('error') }
     }
     scheduleLayout(); onStatus('saved')
   }
   addFilesRef.current = addFiles
+  // Where + puts a file (SPEC §20.82): where the student is looking, not under everything at the end of the page. On the canvas,
+  // pinned at the left margin one rule below the top of what is visible — under the pane's top bar when it floats over
+  // the page — even if something is already there (he drags it away). On a document page, which has no places, it flows
+  // right after the first box or file still in view. Returns addFiles' extra arguments.
+  addSpotRef.current = () => {
+    const c = canvasRef.current?.getBoundingClientRect(), pg = pageRef.current?.getBoundingClientRect(); if (!c || !pg) return []
+    const bar = canvasRef.current.closest('.pane')?.querySelector('.topbar')?.getBoundingClientRect()
+    const z = zoomRef.current, top = Math.max(0, ((bar && bar.bottom > c.top ? bar.bottom : c.top) - pg.top) / z)
+    if (!isDoc(layoutRef.current)) return [{ x: Math.max(FLOW_X, (c.left - pg.left) / z + FLOW_X), y: Math.ceil(top / RULE) * RULE + RULE }]
+    let first = null
+    for (const [id, p] of posRef.current || []) {
+      if (p.child || p.pinned) continue
+      const h = sizesRef.current?.get(id)?.h || 0
+      if (p.y + h > top && (!first || p.y < first.y)) first = { id, y: p.y }
+    }
+    return first ? [null, { after: first.id === FIRST ? ensureId(FIRST) : first.id }] : []
+  }
   const onDrop = e => {
     if (e.defaultPrevented) return
     e.preventDefault()
@@ -1116,9 +1278,9 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
         </div>)}
       <div className={'canvas' + (doc ? ' one-column' : '') + (className ? ' ' + className : '')} data-src={dataSrc || undefined} ref={canvasRef} onDragOver={e => e.preventDefault()} onDrop={onDrop}>
         {conflict && <ConflictBanner conflict={conflict} onReload={reloadFromDisk} onKeep={keepMine} />}
-        <div className="page-scaler" style={{ width: extent.w * zoom, height: extent.h * zoom }}>
-          <div className={'page' + (doc ? ' one-column' : '') + (drawing ? ' drawing ' + tool.mode : '')} ref={pageRef} style={{ width: extent.w, height: extent.h, transform: `scale(${zoom})` }} onClick={onCanvasClick} onContextMenuCapture={inkContextMenu}
-            onPointerDownCapture={onInkDown} onPointerMove={onInkMove} onPointerUp={onInkUp} onPointerCancel={onInkUp} onPointerLeave={() => moveEraser(null)} onClickCapture={swallowClickAfterInk}>
+        <div className="page-scaler" style={{ width: extent.w * shown, height: extent.h * shown }}>
+          <div className={'page' + (doc ? ' one-column' : '') + (drawing ? ' drawing ' + tool.mode : '')} ref={pageRef} style={{ width: extent.w, height: extent.h, transform: `scale(${shown})` }} onClick={onCanvasClick} onContextMenuCapture={inkContextMenu}
+            onPointerDownCapture={onInkDown} onPointerMove={onInkMove} onPointerUp={onInkUp} onPointerCancel={onInkUp} onPointerLeave={() => { moveEraser(null); lastPtr.current = null }} onClickCapture={swallowClickAfterInk}>
             {blocks.map(b => {
               const id = b.id || FIRST, p = pos.get(id); if (!p) return null
               const el = (b.id && layout.elements.find(e => e.id === b.id)) || {}
@@ -1163,7 +1325,7 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
                 </div>
               )
             })}
-            <InkSvg elements={layout.elements} pos={pos} extent={extent} colorMap={colorMap} liveRef={livePath} />
+            <InkSvg elements={layout.elements} pos={pos} extent={extent} colorMap={colorMap} liveRef={livePath} liveHlRef={liveHl} />
             {located && <div className="locate-box" style={{ left: located.x - 6, top: located.y - 6, width: located.w + 12, height: located.h + 12 }} />}
             {inkText && (() => {
               const el = layout.elements.find(e => e.id === inkText.id && e.type === 'ink'), f = el && inkFrame(el), b = el && f && penBox(el, f)
@@ -1210,7 +1372,7 @@ const Canvas = forwardRef(function Canvas({ page, external, onStatus, onOpenTitl
           </div>
         </div>
       </div>
-      <Tools tool={tool} setTool={setTool} zoom={zoom} setZoom={setZoom} canUndo={hist.current.undo.length > 0} canRedo={hist.current.redo.length > 0} onUndo={undo} onRedo={redo} penStore={penStore}
+      <Tools tool={tool} setTool={setTool} zoom={zoom} setZoom={v => zoomTo(typeof v === 'function' ? v(zoomRef.current) : v)} canUndo={hist.current.undo.length > 0} canRedo={hist.current.redo.length > 0} onUndo={undo} onRedo={redo} penStore={penStore}
         doc={doc} setDoc={setDoc} dictation={{ on: dictating, supported: dictationSupported, error: dictError, state: dictState, toggle: toggleDictation }} />
     </div>
   )

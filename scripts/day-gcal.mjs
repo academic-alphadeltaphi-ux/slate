@@ -30,9 +30,7 @@ const offsetOn = d => { const s = new Intl.DateTimeFormat('en-US', { timeZone: T
 const iso = min => { const d = addDays(date, Math.floor(min / 1440)), m = ((min % 1440) + 1440) % 1440; return `${d}T${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}:00${offsetOn(d)}` }
 const hash = o => crypto.createHash('sha1').update(JSON.stringify(o)).digest('hex').slice(0, 8)
 
-async function desired() {
-  const g = await D.gatherDay(ROOT, { date })
-  const v = D.viewDay(g)
+async function desired(v) {
   return v.blocks.filter(b => b.state === 'confirmed').map(b => {
     const ev = { summary: b.course ? `${b.course} · ${b.title}` : b.title, start: iso(b.start), end: iso(b.end) }
     const tag = `slate:day:${date}:${b.id}`
@@ -42,13 +40,14 @@ async function desired() {
 const readStdin = async () => { let s = ''; for await (const c of process.stdin) s += c; return s }
 
 if (has('--plan')) {
-  const events = await desired()
-  console.log(JSON.stringify({ calendarId: 'primary', timeZone: TZ, date, window: { from: `${date}T00:00:00${offsetOn(date)}`, to: `${addDays(date, 1)}T04:00:00${offsetOn(addDays(date, 1))}` }, events: events.map(({ hash: _, ...e }) => e) }, null, 2))
+  const v = D.viewDay(await D.gatherDay(ROOT, { date })), events = await desired(v)
+  const end = Math.max(1680, v.window.hardEndMin + 60)        // an hour past the day's end, which is later west of Toronto (SPEC §20.138)
+  console.log(JSON.stringify({ calendarId: 'primary', timeZone: TZ, date, window: { from: `${date}T00:00:00${offsetOn(date)}`, to: iso(end) }, events: events.map(({ hash: _, ...e }) => e) }, null, 2))
 } else if (has('--diff')) {
   let remote
   try { remote = JSON.parse(await readStdin()) } catch { console.error('--diff reads a JSON array on stdin: [{ "id": "<event id>", "tagLine": "<last line of its description>" }]'); process.exit(2) }
   if (!Array.isArray(remote)) { console.error('--diff: an array'); process.exit(2) }
-  const want = await desired()
+  const want = await desired(D.viewDay(await D.gatherDay(ROOT, { date })))
   const mine = remote.filter(r => r && r.id && String(r.tagLine || '').startsWith(`slate:day:${date}:`))
   // Every event under a tag, not the last one seen: a send that failed half way (created, never recorded) left a second
   // event with the same tag, and a map of one per tag hid it for good (review 2026-09-29). One is kept — the one already

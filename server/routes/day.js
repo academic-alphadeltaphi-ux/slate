@@ -9,8 +9,9 @@ import * as W from '../../scripts/lib/work.mjs'
 import { startDayAgent, startSendAgent, summaryOf, nowHM } from '../../scripts/lib/day-agent.mjs'
 import { todayIso } from '../../scripts/lib/terms.mjs'
 import { writeAtomic } from '../../scripts/lib/problems.mjs'
-import { withDefaults, DEFAULT_PREFS, minutesOf, windowFor, toMin } from '../../src/dayplan.js'
+import { withDefaults, DEFAULT_PREFS, minutesOf, windowFor, toMin, prefsOn } from '../../src/dayplan.js'
 import { dayClock, unwrapped } from '../../src/today.js'
+import { clockOn } from '../../scripts/lib/his-zone.mjs'
 
 const readJson = async (p, d) => { try { return JSON.parse(await fs.readFile(p, 'utf8')) } catch { return d } }
 
@@ -36,26 +37,33 @@ export function register(app, { ROOT, wrap, HttpError, repo, env, q }) {
   //   meal    { name, start|null }    a meal's hour for the day (null puts it back)
   //   mealsize { name, minutes, start? }   a meal's standing length, every day
   //   workable { id, on|null }        an event he can (or cannot) work through
-  // Times are HH:MM, unwrapped past midnight (25:30). Returns { day, notice }.
+  //   piece   { id, done }            a piece of a task ticked (or not): the block is done, the task stays open (§20.122)
+  // Times are minutes of the day (Toronto's, as the day holds them), or HH:MM on his clock, unwrapped past midnight (25:30; SPEC
+  // §20.138). Returns { day, notice }.
   // The gather and the write are one step, in turn with every other writer of the day (D.serialDay): two quick drags, or
   // a drag while Claude's draft lands, each read the other's write.
   app.post('/api/day/act', wrap(async (req, res) => {
-    const b = req.body || {}, date = dateOf(req)
+    const b = req.body || {}, date = dateOf(req), at = v => (typeof v === 'number' ? v : String(v || ''))
     const { g, out, saved } = await D.serialDay(ROOT, async () => {
       if (b.op === 'mealsize') { try { await D.setMealMinutes(ROOT, String(b.name || ''), Number(b.minutes)) } catch (e) { throw new HttpError(400, e.message) } }
       const g = await D.gatherDay(ROOT, { date })
       let out
       try {
-        if (b.op === 'place') out = D.placeRow(g, g.day, { rowId: String(b.rowId || ''), start: String(b.start || ''), end: String(b.end || '') })
-        else if (b.op === 'move') out = D.moveBlock(g, g.day, { id: String(b.id || ''), start: String(b.start || ''), end: String(b.end || '') })
+        if (b.op === 'place') out = D.placeRow(g, g.day, { rowId: String(b.rowId || ''), start: at(b.start), end: at(b.end) })
+        else if (b.op === 'move') out = D.moveBlock(g, g.day, { id: String(b.id || ''), start: at(b.start), end: at(b.end) })
         else if (b.op === 'remove') out = D.removeBlock(g, g.day, { id: String(b.id || '') })
         else if (b.op === 'confirm') out = D.confirmBlocks(g, g.day, { ids: Array.isArray(b.ids) ? b.ids.map(String) : null })
-        else if (b.op === 'meal') out = D.moveMeal(g, g.day, { name: String(b.name || ''), start: b.start == null ? null : String(b.start) })
-        else if (b.op === 'mealsize') out = D.moveMeal(g, g.day, { name: String(b.name || ''), start: b.start == null ? undefined : String(b.start) })
+        else if (b.op === 'meal') out = D.moveMeal(g, g.day, { name: String(b.name || ''), start: b.start == null ? null : at(b.start) })
+        else if (b.op === 'mealsize') out = D.moveMeal(g, g.day, { name: String(b.name || ''), start: b.start == null ? undefined : at(b.start) })
         else if (b.op === 'workable') out = D.setWorkable(g, g.day, { id: String(b.id || ''), on: b.on === null || b.on === undefined ? null : !!b.on })
-        else throw new Error('op: place, move, remove, confirm, meal, mealsize or workable')
+        else if (b.op === 'piece') out = D.tickPiece(g, g.day, { id: String(b.id || ''), done: b.done !== false })
+        else throw new Error('op: place, move, remove, confirm, meal, mealsize, workable or piece')
       } catch (e) { throw new HttpError(400, e.message) }
-      return { g, out, saved: await D.writeDay(ROOT, out.day, { g }) }
+      const saved = await D.writeDay(ROOT, out.day, { g })
+      // The piece's minutes go to the work log as unfinished work on its task, so the row takes what is left (§20.122).
+      if (b.op === 'piece') { const k = out.block; await W.pieceWork(ROOT, { rowId: k.rowId, title: k.title, courseKey: k.courseKey, course: k.course, kind: k.kind, blockId: k.id, minutes: k.end - k.start, date, done: b.done !== false }) }
+      const log = b.op === 'piece' ? await W.readLog(ROOT) : null
+      return { g: log ? { ...g, worked: W.workedOf(log), blockWorked: W.blockWorkedOf(log) } : g, out, saved }
     })
     res.json({ day: D.viewDay({ ...g, day: saved }, saved), notice: out.notice || null })
   }))
@@ -87,10 +95,11 @@ export function register(app, { ROOT, wrap, HttpError, repo, env, q }) {
     // an agent apiece. The agent's own job replaces the claim; anything else gives the slot back.
     const prev = drafting, claim = drafting = { running: true, ok: null, startedAt: new Date().toISOString(), finishedAt: null, date, from: null, output: '' }
     try {
-      const s = await settings(), { prefs } = await D.readPrefs(ROOT)
-      // Today is drafted from now, and today runs to its hard end: at 00:40 the day still open is yesterday, from 24:40.
-      const c = dayClock(todayIso(), toMin(nowHM()), windowFor(date, prefs).hardEnd)
-      const from = date === c.date ? unwrapped(c.nowMin) : null
+      const s = await settings(), { prefs } = await D.readPrefs(ROOT), { shift } = clockOn(date)
+      // Today is drafted from now, and today runs to its hard end: at 00:40 the day still open is yesterday, from 24:40. The hard
+      // end is on his clock, and so is the hour the draft starts from (SPEC §20.138).
+      const c = dayClock(todayIso(), toMin(nowHM()), windowFor(date, prefsOn(prefs, shift)).hardEnd)
+      const from = date === c.date ? unwrapped(Math.max(0, c.nowMin + shift)) : null
       await D.setRequest(ROOT, date, typeof req.body?.note === 'string' ? req.body.note : '')
       if (!s.brain) {
         // Claude is not the brain: the packer's arithmetic, at once, the same way a draft of Claude's is laid.
@@ -132,7 +141,14 @@ export function register(app, { ROOT, wrap, HttpError, repo, env, q }) {
       if (b.op === 'start') return res.json({ running: await W.startWork(ROOT, { ...b, planned: Number.isFinite(b.planned) ? b.planned : e?.minutes ?? null, ...measure(e) }) })
       if (b.op === 'pause') return res.json({ running: await W.pauseWork(ROOT) })
       if (b.op === 'resume') return res.json({ running: await W.resumeWork(ROOT) })
-      if (b.op === 'stop') return res.json({ running: null, session: await W.stopWork(ROOT, { done: b.done !== false, minutes: Number.isFinite(b.minutes) ? b.minutes : null }) })
+      if (b.op === 'stop') {
+        const session = await W.stopWork(ROOT, { done: b.done !== false, minutes: Number.isFinite(b.minutes) ? b.minutes : null })
+        // The timer on a piece (§20.122): its *Done* marks the piece done on its day, never the task.
+        if (session.piece && session.pieceDone && session.blockId) {
+          await D.serialDay(ROOT, async () => { const g = await D.gatherDay(ROOT, { date: session.date }); if (!g.day.blocks.some(x => x.id === session.blockId)) return; try { await D.writeDay(ROOT, D.tickPiece(g, g.day, { id: session.blockId }).day, { g }) } catch { } }).catch(() => { })
+        }
+        return res.json({ running: null, session })
+      }
       if (b.op === 'drop') return res.json({ running: null, dropped: await W.dropWork(ROOT) })
       if (b.op === 'asked') return res.json({ running: (await W.readLog(ROOT)).running, session: await W.askedWork(ROOT, { ...b, ...measure(e) }) })
     } catch (e) { throw new HttpError(400, e.message) }

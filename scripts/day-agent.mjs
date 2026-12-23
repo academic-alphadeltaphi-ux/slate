@@ -5,6 +5,7 @@
 //
 //   node scripts/day-agent.mjs --date 2026-09-29 --from now      today, from the current hour
 //   node scripts/day-agent.mjs --date 2026-09-30                  a whole day ahead
+//   --from is an hour on the student's clock, wherever he is (SPEC §20.138); `now` is his now
 //   --note "light day, ECO208 first"   the student's own line: saved as the day's request, read in the brief (and by his next Draft)
 //   --steer "…"   one line for this run only — the morning run's correction to a draft — shown in the brief as `runSteer`,
 //                 weighed below his note, never saved
@@ -14,7 +15,7 @@ import { guardFlags } from './lib/argv.mjs'
 import { todayIso } from './lib/terms.mjs'
 import { readJson } from './lib/problems.mjs'
 import * as D from './lib/day.mjs'
-import { startDayAgent, nowHM, steerLine } from './lib/day-agent.mjs'
+import { startDayAgent, hisNow, steerLine } from './lib/day-agent.mjs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -26,7 +27,7 @@ const ROOT = notesRoot(args)
 const repo = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const date = val('--date') || todayIso()
 if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) { console.error(USAGE); process.exit(2) }
-const fromArg = val('--from'), from = fromArg === 'now' ? nowHM() : fromArg
+const fromArg = val('--from'), from = fromArg === 'now' ? hisNow(date) : fromArg
 if (from && !/^\d{1,2}:\d{2}$/.test(from)) { console.error('--from: HH:MM or now'); process.exit(2) }
 if (val('--note') != null) await D.setRequest(ROOT, date, val('--note'))
 

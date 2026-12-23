@@ -14,6 +14,7 @@ import { isoNow } from './format.js'
 import { inkHashOf } from '../src/inkhash.js'
 import { hasDevTools } from './devtools.js'
 import { enabled } from './edition.js'
+import { MAC, PLATFORM } from '../scripts/lib/platform.mjs'
 
 export const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 export const BIN = path.join(REPO, 'desktop', 'hwr', 'bin', 'hwr')
@@ -83,6 +84,9 @@ export function ensureRunner({ force = false } = {}) {
     const want = process.env.SLATE_HWR_RUNNER || ''
     const next = freshState()
     if (!enabled('hwr')) { next.note = 'Handwriting recognition is off in this edition.'; next.probedAt = Date.now(); state = next; return state }
+    // Off a Mac there is no Vision to find (SPEC §20.87, §20.89): no build, and no uv run that would try to install PyObjC
+    // on Linux at every probe. The same words as hwr.mjs --check.
+    if (!MAC) { next.note = `Handwriting recognition needs Apple Vision; this machine is ${PLATFORM}.`; next.probedAt = Date.now(); state = next; return state }
     if (want !== 'pyobjc' && want !== 'none') {
       // The Swift helper is compiled with the developer tools; without them `xcrun` is an install dialog
       // (server/devtools.js), so the build is never attempted and the uv path below answers instead.
@@ -125,7 +129,8 @@ function withPageLock(key, fn) {
   return next
 }
 
-const penStrokes = el => (el.strokes || []).filter(s => s && s.tool !== 'highlighter' && Array.isArray(s.points) && s.points.length)
+// Highlighter marks and shapes (a line, an arrow, a box, a circle: SPEC §20.82) are not writing, and never reach the recogniser.
+const penStrokes = el => (el.strokes || []).filter(s => s && s.tool !== 'highlighter' && !s.shape && Array.isArray(s.points) && s.points.length)
 
 // The core. Reads the page, recognises the wanted ink elements outside the lock (seconds), then re-reads under the
 // lock and writes only the elements whose stroke ids are still what was recognised; an element that changed

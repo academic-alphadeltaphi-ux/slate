@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api.js'
-import { standing, neededFor, progress, componentScore, TARGETS } from '../grade.js'
+import { standing, neededFor, progress, componentScore, lostPts, TARGETS } from '../grade.js'
 
 // Where your mark stands, for one course (SPEC §20.15). Rewritten because the old one answered in three cramped
 // statistic boxes that collided as soon as the card was narrow, and buried the only question worth asking.
@@ -27,13 +27,13 @@ const has = x => (x?.avg != null) || (Array.isArray(x?.all) && x.all.some(v => t
 const dropNote = f => { const pct = f * 100, n = Math.round(1 / f); return Math.abs(pct - Math.round(pct)) < 1e-6 ? `lowest ${Math.round(pct)}% dropped` : Math.abs(n * f - 1) < 0.01 ? `lowest 1 of ${n} dropped` : `lowest ${pct.toFixed(1)}% dropped` }
 
 // The marks to keep: every cell Quercus has not marked, as it stands on the screen. A list keeps its numbers in order.
-function keepable(g, scores, quercus) {
+function keepable(g, scores, quercus, kept) {
   const out = {}
   for (const comp of g.components) {
     const s = scores[comp.key], q = quercus[comp.key] || {}
     if (!s) continue
     if (comp.many) {
-      if (has(q)) continue
+      if (has(q)) { if (comp.count && kept?.[comp.key]?.all) out[comp.key] = kept[comp.key]; continue }   // the missed ones he entered stay on file (SPEC §20.132)
       const all = Array.isArray(s.all) ? s.all.filter(v => typeof v === 'number') : null
       if (all?.length) out[comp.key] = { all }
       else if (!Array.isArray(s.all) && s.avg != null) out[comp.key] = { avg: s.avg }
@@ -84,13 +84,14 @@ export default function GradeSim({ course, onSaved }) {
     const v = pick(scores)
     if (!same(pick(base), v)) return 'trying'
     if (v == null) return ''
+    if (typeof ik === 'number' && mineFrom[ck]?.avg && ik >= (quercus[ck]?.all?.length || 0)) return 'mine'   // a missed one of his, after Quercus's
     if (ik === 'avg' || typeof ik === 'number') return has(quercus[ck]) ? 'known' : mineFrom[ck]?.avg ? 'mine' : ''
     return quercus[ck]?.[ik] != null ? 'known' : mineFrom[ck]?.[ik] ? 'mine' : ''
   }
   const touched = JSON.stringify(scores) !== JSON.stringify(base)
-  const nowKeep = useMemo(() => keepable(g, scores, quercus), [g, scores, quercus])
   const kept = live.myMarks || {}
-  const toKeep = touched && JSON.stringify(nowKeep) !== JSON.stringify(keepable(g, base, quercus))
+  const nowKeep = useMemo(() => keepable(g, scores, quercus, kept), [g, scores, quercus, live.myMarks])
+  const toKeep = touched && JSON.stringify(nowKeep) !== JSON.stringify(keepable(g, base, quercus, kept))
 
   const save = async patch => {
     setBusy(true); setErr(null)
@@ -103,7 +104,7 @@ export default function GradeSim({ course, onSaved }) {
   // A kept mark Quercus has since marked counts for nothing; forgetting it takes it off the file.
   const forgetOverridden = () => {
     const next = clone(kept)
-    for (const o of live.overridden || []) { if (o.item === 'avg') delete next[o.comp]; else if (next[o.comp]) { delete next[o.comp][o.item]; if (!Object.keys(next[o.comp]).length) delete next[o.comp] } }
+    for (const o of live.overridden || []) { if (o.item === 'avg') { if (o.zeros) next[o.comp] = { all: Array(o.zeros).fill(0) }; else delete next[o.comp] } else if (next[o.comp]) { delete next[o.comp][o.item]; if (!Object.keys(next[o.comp]).length) delete next[o.comp] } }
     save({ marks: next })
   }
   // The target is kept as he types it, once it is a real percent (or cleared when the field is emptied).
@@ -129,9 +130,9 @@ export default function GradeSim({ course, onSaved }) {
         <div className="sim-stat">
           <div className="sim-k">Where you stand</div>
           {st.best?.grade == null
-            ? <div className="sim-none">Nothing marked yet</div>
+            ? <div className="sim-none">{st.best?.lost ? 'No mark yet' : 'Nothing marked yet'}</div>
             : <div className="sim-big">{fmt(st.best.grade)}<small>%</small>{st.letter && <span className="sim-letter">{st.letter}</span>}</div>}
-          <div className="sim-s">{prog.written}% of the course written{g.schemes.length > 1 && st.best?.name ? ` · ${st.best.name} is ahead` : ''}</div>
+          <div className="sim-s">{prog.written}% of the course written{g.schemes.length > 1 && st.best?.name ? ` · ${st.best.name} is ahead` : ''}{st.best?.lost ? ` · ${lostPts(st.best.lost)}% lost to missed work` : ''}</div>
         </div>
         <div className="sim-stat">
           <div className="sim-k">If the rest averages</div>
@@ -168,12 +169,11 @@ export default function GradeSim({ course, onSaved }) {
           const w = g.schemes.map(s => s.weights[comp.key]).filter(x => x != null)
           const weight = comp.bonus ? `+${Math.round(comp.bonus * 100)}% bonus` : [...new Set(w)].map(x => x + '%').join(' / ')
           const rule = [...new Set(g.schemes.map(s => s.best?.[comp.key]).filter(Boolean))]
-          const note = [rule.length ? `best ${rule.join('/')}` : '', comp.best ? `top ${comp.best} of ${comp.count}` : '', comp.dropLowestFraction ? dropNote(comp.dropLowestFraction) : ''].filter(Boolean).join(' · ')
+          const note = [comp.many && comp.count ? `${comp.count} in the year` : '', rule.length ? `best ${rule.join('/')}` : '', comp.best ? `top ${comp.best} of ${comp.count}` : '', comp.dropLowestFraction ? dropNote(comp.dropLowestFraction) : ''].filter(Boolean).join(' · ')
           const list = comp.many && oneByOne.has(comp.key)
           const marks = list ? (scores[comp.key]?.all || []) : null
-          const counted = list ? componentScore(comp, scheme0, scores).value : null
-          // how many of the marks on screen the drop rule leaves out, the same floor src/grade.js takes
-          const dropped = list && comp.dropLowestFraction ? Math.floor(marks.filter(v => typeof v === 'number').length * comp.dropLowestFraction + 1e-3) : 0
+          const sc = list ? componentScore(comp, scheme0, scores) : null, counted = sc?.value ?? null
+          const dropped = sc?.dropped || 0   // how many of the marks on screen the drop rule leaves out
           const cell = (key, label, date, value, onChange, k) => (
             <label key={key} className={'sim-cell' + (k ? ' ' + k : '')} title={k === 'known' ? 'From Quercus' : k === 'mine' ? 'Entered by you' : k === 'trying' ? 'Only a try until you keep it' : undefined}>
               <span className="sim-cell-n">{label}</span>
@@ -181,12 +181,19 @@ export default function GradeSim({ course, onSaved }) {
               <span className="sim-cell-d">{date ? day(date) : ''}</span>
               <input type="number" min="0" max="100" placeholder="—" value={value ?? ''} onChange={e => onChange(e.target.value)} />
             </label>)
+          // a missed item with no mark (terms.mjs `missed`, SPEC §20.86): a zero, not an open row to try a mark in
+          const missedCell = it => (
+            <div key={it.key} className="sim-cell missed" title="Missed, with no make-up: it counts as 0, and a best-of rule drops it first. A mark from Quercus, or one you keep, counts instead.">
+              <span className="sim-cell-n">{it.label}</span>
+              <span className="sim-cell-d">{it.date ? day(it.date) : ''}</span>
+              <span className="sim-cell-missed">missed</span>
+            </div>)
           return (
             <div key={comp.key} className="sim-comp">
               <div className="sim-comp-head"><b>{comp.label}</b><span className="pill">{weight}</span>{note && <i>{note}</i>}</div>
               <div className="sim-cells">
-                {!comp.many && comp.items.map(it => cell(it.key, it.label, it.date, scores[comp.key]?.[it.key], v => set(comp.key, it.key, v), kind(comp.key, it.key)))}
-                {comp.many && !list && cell('avg', 'Average so far', null, scores[comp.key]?.avg, v => set(comp.key, 'avg', v), kind(comp.key, 'avg'))}
+                {!comp.many && comp.items.map(it => (it.missed && scores[comp.key]?.[it.key] == null ? missedCell(it) : cell(it.key, it.label, it.date, scores[comp.key]?.[it.key], v => set(comp.key, it.key, v), kind(comp.key, it.key))))}
+                {comp.many && !list && cell('avg', comp.bonus ? 'Earned so far' : 'Average so far', null, scores[comp.key]?.avg, v => set(comp.key, 'avg', v), kind(comp.key, 'avg'))}
                 {list && [...marks, null].map((v, i) => cell('n' + i, i < marks.length ? `Mark ${i + 1}` : 'Add a mark', null, v, x => setNth(comp.key, i, x), i < marks.length ? kind(comp.key, i) : ''))}
               </div>
               {/* one by one only where there can be a list: his own component, or Quercus's when it returned each mark */}

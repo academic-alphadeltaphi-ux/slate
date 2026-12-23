@@ -7,9 +7,13 @@ import fsSync from 'node:fs'
 import path from 'node:path'
 import { COURSES, weeks, weekFor, localStamp } from './terms.mjs'
 import { readJson, writeAtomic } from './problems.mjs'
+import { writeStatusSnapshot } from './status-snapshot.mjs'
+import { ownerAlive } from './run-owner.mjs'
+import { readReview, FOR_FLAG } from './review.mjs'
+import { isTrialFlag, topicsLine } from '../../src/review.js'
 import { movePage, reorder, followHub, followSyncState, restoreSyncState, setKind, setPart, splitRel, KINDS, WHICH_CLASS, INBOX_PREFIX } from './move.mjs'
 import { parsePage, joinPage, newId } from '../../server/format.js'
-import { expandMeetings } from '../../src/calendar.js'
+import { expandMeetings, meetingId, classKinds } from '../../src/calendar.js'
 import { taskKey, planTasks, findPlanBlock, planPageRel, flipTask, groupKey, meetingLabel, weekGroupLabel } from '../../src/plan.js'
 
 export const BRAIN_JSON = root => path.join(root, 'Hub', '_brain.json')
@@ -53,6 +57,7 @@ export async function readBrain(root) {
 export async function writeBrain(root, brain) {
   brain.decisions = brain.decisions.slice(-1000); brain.runs = brain.runs.slice(-200)
   await writeAtomic(BRAIN_JSON(root), json(brain))
+  await writeStatusSnapshot(root, brain)   // the watchers' copy outside ~/Desktop (§20.77); never throws, only the student's own root
 }
 export const readSettings = async root => (await readJson(SETTINGS_JSON(root), {})) || {}
 export const brainEnabled = async root => !!(await readSettings(root)).brain
@@ -116,9 +121,11 @@ const badName = s => !s || s.length > 120 || s.startsWith('.') || s.startsWith('
 const pageExists = async (root, rel) => /\.md$/.test(rel) && exists(path.join(root, safeRel(rel)))
 export const weekNOf = (courseKey, attach) => attach?.week ?? (attach?.class ? weekFor(COURSES[courseKey].term, attach.class.date)?.n ?? null : null)
 
-// checkTask(root, input) → a task as the registry keeps it, or throws with the one thing that is wrong.
+// checkTask(root, input, brain) → a task as the registry keeps it, or throws with the one thing that is wrong.
 //   { course, what, class: { date, kind? } | week: n | due, level?, kind?, due?, dueTime?, link?, source?, reason }
-export async function checkTask(root, input) {
+// A class is named by the kind the timetable gives it or the kind Claude says it is that day (brain.classes, SPEC §20.93),
+// and kept under the timetable's: the slot's own name, which brain.mjs check reads and an undo of that word leaves standing.
+export async function checkTask(root, input, brain = null) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('a task is a JSON object')
   const courseKey = courseKeyOf(input.course ?? input.courseKey)
   if (!courseKey) throw new Error(`course: one of ${codes()}`)
@@ -135,10 +142,11 @@ export async function checkTask(root, input) {
   let attach
   if (cls) {
     if (typeof cls !== 'object' || !ISO.test(String(cls.date))) throw new Error('class: { "date": "YYYY-MM-DD", "kind": "Lecture" }')
-    const on = expandMeetings(cls.date, cls.date).filter(m => m.courseKey === courseKey && (!cls.kind || m.kind === cls.kind))
+    const all = expandMeetings(cls.date, cls.date, { classes: brain?.classes || null }).filter(m => m.courseKey === courseKey)
+    const shown = all.filter(m => !cls.kind || m.kind === cls.kind), on = shown.length ? shown : all.filter(m => m.was === cls.kind)
     if (!on.length) throw new Error(`class: ${info.code} has no ${cls.kind ? String(cls.kind).toLowerCase() : 'class'} on ${cls.date}`)
     if (on.length > 1) throw new Error(`class: ${info.code} has a ${on.map(m => m.kind.toLowerCase()).join(' and a ')} on ${cls.date} — say which with class.kind`)
-    attach = { class: { date: cls.date, kind: on[0].kind } }
+    attach = { class: { date: cls.date, kind: on[0].was || on[0].kind } }
   } else if (week != null) {
     const w = weeks(info.term).find(x => x.n === Number(week))
     if (!w) throw new Error(`week: ${info.code} has weeks 1–${weeks(info.term).length}`)
@@ -161,7 +169,16 @@ export async function checkTask(root, input) {
   const minutes = input.minutes === undefined || input.minutes === null ? null : (Number.isInteger(input.minutes) && input.minutes >= 0 && input.minutes <= 600 ? input.minutes : (() => { throw new Error('minutes: a whole number of minutes, 0 to 600 (0 = sat in the room, no time of its own)') })())
   const weight = input.weight === undefined || input.weight === null ? null : (typeof input.weight === 'number' && input.weight >= 0 && input.weight <= 100 ? input.weight : (() => { throw new Error('weight: percent of the final mark, 0 to 100') })())
   const splittable = input.splittable === undefined || input.splittable === null ? null : typeof input.splittable === 'boolean' ? input.splittable : (() => { throw new Error('splittable: true or false') })()
-  return { id: input.id ?? null, courseKey, what, kind, level, attach, due, dueTime, link, source, graded, minutes, weight, splittable, reason: reasonOf(input.reason) }
+  const reason = reasonOf(input.reason)
+  if (FOR_FLAG.test(reason) && link) await checkFlagged(root, courseKey, link)
+  return { id: input.id ?? null, courseKey, what, kind, level, attach, due, dueTime, link, source, graded, minutes, weight, splittable, reason }
+}
+// A task written for his flags (SPEC §21.13) links the flagged week's page; a week whose flags are all trials — "test",
+// "okk", a keyboard mash, typed to try the dialog — has nothing to review and gets no task, whatever the prompt read (§20.78).
+async function checkFlagged(root, courseKey, link) {
+  const w = weeks(COURSES[courseKey].term).find(x => link === `${courseKey}/${x.dir}.md`)
+  const f = w ? (await readReview(root)).courses[courseKey]?.[w.n] : null
+  if (f && f.topics.every(isTrialFlag)) throw new Error(`${COURSES[courseKey].code} · ${w.label} holds only trial flags (${topicsLine(f.topics)}): not topics, so no review task (SPEC §20.78)`)
 }
 
 // A second task with the same words on the same week's Plan page would share its tick: flipTask flips the first match.
@@ -170,7 +187,8 @@ const clashWith = (brain, t, skipId = null) => Object.values(brain.tasks).find(x
 
 // Whether a task's line is ticked on its week's Plan page.
 export async function tickedOnPage(root, t) {
-  const info = COURSES[t.courseKey], n = weekNOf(t.courseKey, t.attach)
+  const info = COURSES[t.courseKey]; if (!info) return false   // a course slate no longer has: its Plan pages are put away (SPEC §20.95)
+  const n = weekNOf(t.courseKey, t.attach)
   const w = weeks(info.term).find(x => x.n === n); if (!w) return false
   const text = await fs.readFile(path.join(root, planPageRel(t.courseKey, w)), 'utf8').catch(() => null); if (text === null) return false
   const blocks = parsePage(text).blocks, i = findPlanBlock(blocks, null); if (i < 0) return false
@@ -193,7 +211,7 @@ export async function addTasks(root, brain, inputs) {
   for (const [i, input] of list.entries()) {
     const at = list.length > 1 ? `task ${i + 1}: ` : ''
     try {
-      const t = await checkTask(root, input)
+      const t = await checkTask(root, input, brain)
       if (t.id && brain.tasks[t.id]) throw new Error(`${t.id} already exists — use task edit`)
       const same = clashWith(brain, t) || checked.find(x => x.courseKey === t.courseKey && weekNOf(x.courseKey, x.attach) === weekNOf(t.courseKey, t.attach) && taskKey(x.what) === taskKey(t.what))
       if (same) throw new Error(`the same words are already a task in that week (${same.id || 'earlier in this list'}): "${same.what}"`)
@@ -218,7 +236,7 @@ export async function editTask(root, brain, id, patch) {
   const input = { ...before, course: before.courseKey, ...(before.attach.class ? { class: before.attach.class } : { week: before.attach.week }), ...patch }
   if ('class' in patch && patch.class) delete input.week
   if ('week' in patch && patch.week != null) delete input.class
-  const t = await checkTask(root, input)
+  const t = await checkTask(root, input, brain)
   const moved = taskKey(t.what) !== taskKey(before.what) || JSON.stringify(t.attach) !== JSON.stringify(before.attach)
   if (moved && await tickedOnPage(root, before)) throw new Error(`${id} is ticked on its Plan page: its words and its class or week stay as they are — add a new task for the new thing`)
   if (moved && clashWith(brain, t, id)) throw new Error(`the same words are already a task in that week: "${t.what}"`)
@@ -227,13 +245,17 @@ export async function editTask(root, brain, id, patch) {
   return { ...brain.tasks[id], decision: d.id }
 }
 
+// A task of a course slate no longer has (dropped, SPEC §20.95) can still be withdrawn or marked done: its course key stands
+// in for the code.
+const codeOf = courseKey => COURSES[courseKey]?.code || courseKey
+
 export function withdrawTask(brain, id, reason) {
   const before = brain.tasks[id]
   if (!before) throw new Error(`no task ${id}`)
   if (before.withdrawn) throw new Error(`${id} was already withdrawn ${before.withdrawn.at}`)
   const why = reasonOf(reason)
   brain.tasks[id] = { ...before, withdrawn: { at: localStamp(), reason: why } }
-  const d = decide(brain, { type: 'task-withdraw', summary: `${COURSES[before.courseKey].code} · ${before.what}`, reason: why, undo: { before } })
+  const d = decide(brain, { type: 'task-withdraw', summary: `${codeOf(before.courseKey)} · ${before.what}`, reason: why, undo: { before } })
   return { id, decision: d.id }
 }
 
@@ -249,16 +271,19 @@ export async function doneTask(root, brain, id, reason) {
   if (await tickedOnPage(root, before)) throw new Error(`${id} is already ticked on its Plan page`)
   const why = reasonOf(reason)
   brain.tasks[id] = { ...before, done: { at: localStamp(), reason: why } }
-  const d = decide(brain, { type: 'task-done', summary: `${COURSES[before.courseKey].code} · ${before.what}`, reason: why, undo: { task: id } })
+  const d = decide(brain, { type: 'task-done', summary: `${codeOf(before.courseKey)} · ${before.what}`, reason: why, undo: { task: id } })
   return { id, decision: d.id }
 }
-// The line the plan pass ticked on Claude's word, unticked again — never one the student ticked himself.
-async function untickClaudes(root, t) {
-  const info = COURSES[t.courseKey], n = weekNOf(t.courseKey, t.attach)
+// The line the plan pass ticked on Claude's word, unticked again — never one the student ticked himself. Its group is the class's
+// heading as it is now: the kind Claude says the class is that day, when it said one (SPEC §20.93).
+async function untickClaudes(root, t, brain = null) {
+  const info = COURSES[t.courseKey]; if (!info) return false
+  const n = weekNOf(t.courseKey, t.attach)
   const w = weeks(info.term).find(x => x.n === n); if (!w) return false
   const rel = planPageRel(t.courseKey, w), key = taskKey(t.what)
   const st = await readJson(path.join(root, 'Hub', '_plan-state.json'), {})
-  const gk = groupKey(t.attach?.class ? meetingLabel(t.attach.class) : weekGroupLabel(w))
+  const cls = t.attach?.class, as = cls ? brain?.classes?.[meetingId(t.courseKey, cls.date, cls.kind)]?.as : null
+  const gk = groupKey(cls ? meetingLabel({ date: cls.date, kind: as || cls.kind }) : weekGroupLabel(w))
   if (!String(st?.pages?.[rel]?.auto?.[`${gk}|${key}`]?.why || '').startsWith('Claude:')) return false
   const text = await fs.readFile(path.join(root, rel), 'utf8').catch(() => null); if (text === null) return false
   const page = parsePage(text), i = findPlanBlock(page.blocks, st.pages[rel].blockId); if (i < 0) return false
@@ -268,20 +293,39 @@ async function untickClaudes(root, t) {
   return true
 }
 
-// ---- classes: cancelled, or what they are about -----------------------------------------------------------------------------
-export function setClass(brain, { course, date, kind, cancel = null, topic = null, clear = false, reason }) {
+// ---- classes: cancelled, what they are about, what kind of class and where (SPEC §20.93) -------------------------------------
+// One entry per class, under the timetable's meeting id. `kind` names the class as the timetable has it or as it is shown
+// now; `as` is what it is that day (a lecture in a tutorial's slot), the slot's own kind takes that off; `where` its room.
+export function setClass(brain, { course, date, kind, cancel = null, topic = null, as = null, where = null, clear = false, reason }) {
   const courseKey = courseKeyOf(course); if (!courseKey) throw new Error(`course: one of ${codes()}`)
   if (!ISO.test(String(date))) throw new Error('date: YYYY-MM-DD')
-  const m = expandMeetings(date, date).find(x => x.courseKey === courseKey && x.kind === kind)
+  const day = expandMeetings(date, date, { classes: brain.classes }).filter(x => x.courseKey === courseKey)
+  const m = day.find(x => (x.was || x.kind) === kind) || day.find(x => x.kind === kind)
   if (!m) throw new Error(`${COURSES[courseKey].code} has no ${String(kind).toLowerCase()} on ${date}`)
-  if (!clear && cancel === null && topic === null) throw new Error('say --cancel "why", --topic "what it is about" or --clear')
+  if (!clear && cancel === null && topic === null && as === null && where === null) throw new Error('say --cancel "why", --topic "what it is about", --as <kind>, --where "room" or --clear')
+  const slot = m.was || m.kind, code = COURSES[courseKey].code
+  let asKind = null
+  if (as !== null) {
+    const kinds = classKinds()
+    asKind = kinds.find(k => k.toLowerCase() === String(as).trim().toLowerCase())
+    if (!asKind) throw new Error(`--as: one of ${kinds.join(', ')} (the kinds the timetable has)`)
+    const other = day.find(x => x.id !== m.id && x.kind === asKind)
+    if (other) throw new Error(`${code} already has a ${asKind.toLowerCase()} on ${date} (${other.start}–${other.end}): one date holds one class of a kind`)
+  }
   const why = reasonOf(reason)
   const key = m.id, before = brain.classes[key] || null
   if (clear) { if (!before) throw new Error(`nothing is set on ${key}`); delete brain.classes[key] }
-  else brain.classes[key] = { ...(before || {}), ...(cancel !== null ? { cancel: oneLine(cancel, 'cancel', 3, 120) } : {}), ...(topic !== null ? { topic: oneLine(topic, 'topic', 2, 160) } : {}), reason: why, at: localStamp() }
-  const what = clear ? 'cleared' : [cancel !== null ? `cancelled: ${cancel}` : null, topic !== null ? `topic: ${topic}` : null].filter(Boolean).join(' · ')
-  const d = decide(brain, { type: 'class', summary: `${COURSES[courseKey].code} ${kind} ${date} · ${what}`, reason: why, undo: { key, before } })
-  return { key, entry: brain.classes[key] || null, decision: d.id }
+  else {
+    const next = { ...(before || {}), ...(cancel !== null ? { cancel: oneLine(cancel, 'cancel', 3, 120) } : {}), ...(topic !== null ? { topic: oneLine(topic, 'topic', 2, 160) } : {}), ...(where !== null ? { where: oneLine(where, 'where', 2, 60) } : {}) }
+    if (asKind === slot) { if (!next.as) throw new Error(`${code}'s ${slot.toLowerCase()} on ${date} is already a ${slot.toLowerCase()}`); delete next.as }
+    else if (asKind) next.as = asKind
+    const { reason: _r, at: _a, ...said } = next
+    if (Object.keys(said).length) brain.classes[key] = { ...said, reason: why, at: localStamp() }
+    else delete brain.classes[key]   // `--as` its own kind took off the only word there was
+  }
+  const what = clear ? 'cleared' : [asKind ? (asKind === slot ? `a ${slot.toLowerCase()} again` : `as ${asKind}`) : null, where !== null ? `where: ${where}` : null, cancel !== null ? `cancelled: ${cancel}` : null, topic !== null ? `topic: ${topic}` : null].filter(Boolean).join(' · ')
+  const d = decide(brain, { type: 'class', summary: `${code} ${slot} ${date} · ${what}`, reason: why, undo: { key, before } })
+  return { key, slot, entry: brain.classes[key] || null, decision: d.id }
 }
 
 // ---- questions for the student -----------------------------------------------------------------------------------------------------
@@ -491,23 +535,51 @@ export async function linkAnnouncement(root, brain, annRel, weekDirs, reason) {
 }
 
 // ---- runs -------------------------------------------------------------------------------------------------------------------
-export function startRun(brain, note = null) {
+// A run nobody closed (the session died while the Mac slept, 2026-09-27) ends where its work ended, not when it is found:
+// stamped with the next start it read as a 25-hour run with no decisions. The latest stamp by time, not by text — a run
+// that crossed a time-zone change (r-rndige: +02:00, then the Toronto clock) sorted wrong as strings.
+function closeInterrupted(brain, run, why) {
+  const mine = brain.decisions.filter(d => d.run === run.id && !d.undone)
+  const last = mine.map(d => d.at).filter(s => s && !Number.isNaN(Date.parse(s))).reduce((a, b) => (a && Date.parse(a) >= Date.parse(b) ? a : b), null)
+  run.endedAt = last || run.startedAt
+  run.decisions = mine.length
+  run.note = [run.note, `interrupted: ${why}`].filter(Boolean).join(' · ')
+}
+// A morning run lasts two hours, six at the worst seen (r-1gp9dc); one open longer is not running (SPEC §20.78).
+export const RUN_MAX_HOURS = 8
+// Why the open run should be closed now, or null: its session is gone (run-owner.mjs), or it has been open over 8 hours.
+export function runToSettle(brain, { now = new Date(), alive = ownerAlive } = {}) {
   const open = brain.runs.find(r => r.id === brain.current && !r.endedAt)
-  // A run nobody closed (the session died while the Mac slept, 2026-09-27) ends where its work ended, not when the next
-  // one starts: stamped with the next start it read as a 25-hour run with no decisions.
-  if (open) {
-    const mine = brain.decisions.filter(d => d.run === open.id && !d.undone)
-    open.endedAt = mine.map(d => d.at).filter(Boolean).sort().pop() || open.startedAt
-    open.decisions = mine.length
-    open.note = [open.note, 'interrupted: never closed, closed by the next run'].filter(Boolean).join(' · ')
-  }
-  const r = { id: 'r-' + newId(), startedAt: localStamp(), endedAt: null, note: note || null, decisions: 0 }
+  if (!open) return null
+  if (open.owner && alive(open.owner) === false) return { run: open, why: `its session (pid ${open.owner.pid}) ended without run done` }
+  if (now - new Date(open.startedAt) > RUN_MAX_HOURS * 3600_000) return { run: open, why: `open over ${RUN_MAX_HOURS} h, closed automatically` }
+  return null
+}
+// Closes it as interrupted → the run it closed, or null. Every brain.mjs write and `status` call this; so does Slate's
+// server every 15 minutes (`run settle`), so Home and the watchers' snapshot stop reading a dead run as running.
+export function settleRun(brain, opts) {
+  const s = runToSettle(brain, opts)
+  if (!s) return null
+  closeInterrupted(brain, s.run, s.why)
+  brain.current = null
+  return s.run
+}
+// `owner`: the session it runs under (run-owner.mjs findOwner), so a dead one is seen without waiting for the next run.
+export function startRun(brain, note = null, { owner = null } = {}) {
+  const open = brain.runs.find(r => r.id === brain.current && !r.endedAt)
+  if (open) closeInterrupted(brain, open, 'never closed, closed by the next run')
+  const r = { id: 'r-' + newId(), startedAt: localStamp(), endedAt: null, note: note || null, decisions: 0, ...(owner ? { owner } : {}) }
   brain.runs.push(r); brain.current = r.id
   return r
 }
 export function endRun(brain, note = null) {
   const r = brain.runs.find(x => x.id === brain.current)
-  if (!r) throw new Error('no run in progress (brain.mjs run start)')
+  if (!r) {
+    // the coordinator's own run may have been closed under it — say so, so it is reported and not started again
+    const last = brain.runs[brain.runs.length - 1]
+    const auto = last && /interrupted: (its session|open over)/.test(last.note || '') ? ` — the last run, ${last.id}, was closed as ${last.note.split(' · ').pop()} (SPEC §20.78)` : ''
+    throw new Error(`no run in progress (brain.mjs run start)${auto}`)
+  }
   r.endedAt = localStamp(); if (note) r.note = note
   r.decisions = brain.decisions.filter(d => d.run === r.id && !d.undone).length
   brain.current = null
@@ -541,7 +613,7 @@ export async function undoDecision(root, brain, id) {
     brain.tasks[u.before.id] = u.before
   } else if (d.type === 'task-done') {
     const t = brain.tasks[u.task]
-    if (t) { brain.tasks[u.task] = { ...t, done: null }; await untickClaudes(root, t) }
+    if (t) { brain.tasks[u.task] = { ...t, done: null }; await untickClaudes(root, t, brain) }
   } else if (d.type === 'class') {
     if (u.before) brain.classes[u.key] = u.before; else delete brain.classes[u.key]
   } else if (d.type === 'link') {

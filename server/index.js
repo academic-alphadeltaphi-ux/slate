@@ -2,6 +2,7 @@ import express from 'express'
 import { execFile, spawn } from 'node:child_process'
 import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as store from './fs.js'
@@ -9,10 +10,14 @@ import { ROOT, HttpError } from './fs.js'
 import * as search from './search.js'
 import * as watch from './watch.js'
 import * as git from './git.js'
+import * as background from './background.js'
 import { CLAUDE_MD, CONTRACT_VERSION } from './claude-md.js'
 import { EDITION, ED, enabled, BUDGET, CADENCE_DAYS, RUNNER } from './edition.js'
-import { childPath, WIN } from '../scripts/lib/platform.mjs'
+import { childPath, WIN, MAC } from '../scripts/lib/platform.mjs'
+import { syncConfig } from '../scripts/lib/sync-config.mjs'
+import { notLiveRoot } from '../scripts/lib/root.mjs'
 import { readMarks, applyMarks } from '../scripts/lib/marks.mjs'
+import { withRowScores } from '../scripts/lib/problems.mjs'
 import { readReview } from '../scripts/lib/review.mjs'
 
 const PORT = Number(process.env.SLATE_PORT || 5174)
@@ -55,8 +60,8 @@ const ctx = { store, ROOT, HttpError, wrap, q, git, watch, search, PORT, repo, e
 // Which edition this install is (SPEC §21): server/edition.js reads it once at boot from the notes root's settings.
 // The kit the brothers install says "adphi", which leaves Ask unregistered — the route is never mounted, so the
 // feature is not merely hidden on the screen.
-const ALL_ROUTES = ['search', 'plan', 'problems', 'course', 'marks', 'review', 'week', 'library', 'calendar', 'ask', 'hwr', 'export', 'history', 'dictate', 'brain', 'day']
-const ROUTES = ALL_ROUTES.filter(n => (n !== 'ask' || enabled('ask')) && (n !== 'day' || enabled('work')))
+const ALL_ROUTES = ['search', 'plan', 'problems', 'course', 'marks', 'ticked', 'review', 'week', 'library', 'calendar', 'ask', 'hwr', 'export', 'history', 'dictate', 'brain', 'day', 'studytime']
+const ROUTES = ALL_ROUTES.filter(n => (n !== 'ask' || enabled('ask')) && (n !== 'day' || enabled('work')) && (n !== 'studytime' || enabled('studyTime')))
 async function registerRoutes() {
   const loaded = new Set()
   for (const name of ROUTES) {
@@ -76,6 +81,17 @@ async function registerRoutes() {
 export const SPEECH = enabled('speech') && !WIN && (process.arch === 'arm64' || process.env.SLATE_SPEECH === '1')
 export const SPEECH_NOTE = !enabled('speech') || WIN ? 'Transcription and dictation are Mac-only and are not part of this copy.' : 'Transcription and dictation need a Mac with an Apple chip.'
 app.get('/api/health', (req, res) => res.json({ ok: true, root: ROOT, edition: EDITION, repo, budget: BUDGET, cadenceDays: CADENCE_DAYS, runner: RUNNER, crest: ED.crest || null, name: ED.name, speech: SPEECH, speechNote: SPEECH ? null : SPEECH_NOTE }))
+// The window's title for Helper's activity logger, which otherwise needs Accessibility to read it (SPEC §20.80): the desktop
+// app's page sends it on every change, and it lands in ~/.slate/window-<edition>.json, written whole so a reader never
+// sees half a file.
+const WINDOW_FILE = path.join(os.homedir(), '.slate', `window-${EDITION}.json`)
+app.put('/api/window', wrap(async (req, res) => {
+  const title = String(req.body?.title ?? '').slice(0, 500)
+  await fs.mkdir(path.dirname(WINDOW_FILE), { recursive: true })
+  await fs.writeFile(WINDOW_FILE + '.tmp', JSON.stringify({ title, at: new Date().toISOString() }) + '\n')
+  await fs.rename(WINDOW_FILE + '.tmp', WINDOW_FILE)
+  res.json({ ok: true })
+}))
 app.get('/api/tree', wrap(async (req, res) => res.json(await store.tree())))
 app.get('/api/pages', wrap(async (req, res) => res.json(await store.pages(q(req, 'dir')))))
 app.get('/api/page', wrap(async (req, res) => res.json(await store.readPage(q(req, 'path')))))
@@ -83,9 +99,14 @@ app.put('/api/page', wrap(async (req, res) => {
   const { path: p, baseHash, blocks, frontmatter, frontmatterRaw } = req.body || {}
   res.json(await store.writePage(p, { blocks, frontmatter, frontmatterRaw }, baseHash))
 }))
+// The app's background work (SPEC §20.97), started at boot: the assets copy and handwriting recognition in children.
+let bg = null
 app.put('/api/layout', wrap(async (req, res) => {
   const { path: p, baseLayoutHash, layout } = req.body || {}
-  res.json(await store.writeLayout(p, layout, baseLayoutHash))
+  const r = await store.writeLayout(p, layout, baseLayoutHash)
+  // a sidecar that holds ink: its page is recognised once its saves have been quiet for a while, in a child
+  if (bg && !r.unchanged && Array.isArray(layout?.elements) && layout.elements.some(e => e?.type === 'ink')) bg.inkSaved(p)
+  res.json(r)
 }))
 app.post('/api/notebook', wrap(async (req, res) => res.json(await store.createNotebook(req.body?.name))))
 app.post('/api/section', wrap(async (req, res) => res.json(await store.createSection(req.body?.notebook, req.body?.name))))
@@ -125,7 +146,7 @@ async function lastMorning() {
 app.get('/api/hub', wrap(async (req, res) => {
   try {
     const hub = JSON.parse(await fs.readFile(path.join(ROOT, 'Hub', '_hub.json'), 'utf8')), marks = await readMarks(ROOT)
-    hub.courses = (hub.courses || []).map(c => applyMarks(c, marks.courses[c.key]))
+    hub.courses = await Promise.all((hub.courses || []).map(async c => applyMarks(await withRowScores(c, ROOT), marks.courses[c.key])))
     // and the weeks he flagged for review (SPEC §21.13), which the test rows of src/todo.js read as `hub.review`
     res.json({ ...hub, review: (await readReview(ROOT)).courses, edition: EDITION, cadenceDays: CADENCE_DAYS, runner: RUNNER, lastRun: await lastMorning() })
   } catch { res.status(404).json({ error: 'Quercus has not been checked yet — press Check Quercus on Home', edition: EDITION, cadenceDays: CADENCE_DAYS }) }
@@ -285,6 +306,10 @@ if (!routesLoaded.has('search')) {
 }
 app.get('/api/events', (req, res) => watch.subscribe(res))
 app.post('/api/snapshot', wrap(async (req, res) => res.json(await git.snapshot())))
+// The notes sync (SPEC §20.88): GET its last outcome, { on, running, last: { kind, at, pulled, both, note } }; POST a snapshot and
+// a sync now. No screen draws either yet.
+app.get('/api/notes-sync', (req, res) => res.json({ ...git.syncStatus(), ...(bg ? bg.status() : {}) }))
+app.post('/api/notes-sync', wrap(async (req, res) => res.json(await git.syncNow({ repo, env }))))
 
 // The built client (`vite build` → dist/), so the desktop app and `node server/index.js` alone serve the app.
 app.use(express.static(path.join(repo, 'dist')))
@@ -308,6 +333,19 @@ app.use((err, req, res, next) => {
   res.status(status).json({ error: message })
 })
 
+// A morning run whose session died stays open until something closes it (SPEC §20.78): Home reads it as running and the
+// watchers' snapshot as unfinished. While the app is open, `brain.mjs run settle` closes one whose session is gone or that
+// is over 8 hours old — a minute after launch, then every 15. Only where the brain keeps a registry; the child parses the
+// 3 MB file, not this process, whose main thread is the pen's (SPEC §20.6).
+function settleRuns(minutes = 15) {
+  const tick = () => fs.access(path.join(ROOT, 'Hub', '_brain.json')).then(() => execFile(process.execPath, [path.join(repo, 'scripts', 'brain.mjs'), 'run', 'settle', '--json'], { env, cwd: repo, timeout: 60000, windowsHide: true }, (err, stdout, stderr) => {
+    if (err) return console.error('[runs]', (stderr || err.message).trim().split('\n').pop())
+    try { const r = JSON.parse(stdout.trim().split('\n').pop()); if (r.settled) console.log(`[runs] closed ${r.settled.id}: ${r.settled.note}`) } catch { }
+  }), () => { })
+  setTimeout(tick, 60_000).unref()
+  setInterval(tick, minutes * 60_000).unref()
+}
+
 async function boot() {
   await store.ensureRoot()
   // The contract file is owned by the app: rewrite it when the app's version is newer, leave
@@ -320,7 +358,17 @@ async function boot() {
   const version = m ? Number(m[1]) : v1Header ? 1 : null                                       // null = not ours
   if (existing === null || (version !== null && version < CONTRACT_VERSION)) { await fs.writeFile(claudeMd, CLAUDE_MD); console.log('[boot] wrote', claudeMd) }
   await git.ensureRepo()
-  git.schedule(5)
+  git.schedule(5, { repo, env })
+  // Apple Vision, an edition with handwriting, and the live notes — or a suite that asks for it on its own root. Decided
+  // once: none of it changes while the app runs, and the check is asked at every ink save, on the pen's thread.
+  const inkLive = MAC && enabled('hwr') && (process.env.SLATE_INK_LANE === '1' || !notLiveRoot(ROOT))
+  bg = background.start({
+    repo, env, root: ROOT,
+    assetsOn: () => git.syncStatus().on && !!syncConfig({ root: ROOT }).assets,
+    inkOn: () => inkLive,
+  })
+  git.onSynced(r => bg.afterSync(r))
+  settleRuns(15)
   const n = await search.build()
   watch.start()
   app.listen(PORT, '127.0.0.1', () => console.log(`[slate] api on http://127.0.0.1:${PORT}  root=${ROOT}  indexed=${n}`))

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api.js'
 import { Icon } from './Icons.jsx'
+import { fmtToronto } from '../toronto.js'
 import { THIS as ED } from '../edition.js'
 import { useTranscribe, SPEECH } from '../transcribe.js'
 import '../styles/screens.css'
@@ -31,7 +32,7 @@ const KINDS = [
 const LABEL = Object.fromEntries(KINDS.map(([k, l]) => [k, l]))
 const ICON = Object.fromEntries(KINDS.map(([k, , i]) => [k, i]))
 const I = (n, p = { width: 15, height: 15 }) => (Icon[n] || Icon.file)(p)
-const when = ms => (ms ? new Date(ms).toLocaleDateString('en-CA', { month: 'short', day: 'numeric' }) : '')
+const when = ms => (ms ? fmtToronto(ms, { month: 'short', day: 'numeric' }) : '')
 
 export default function Library({ onOpen, onOpenCourse, onOpenWeek, onOpenPair, onAdd }) {
   const [d, setD] = useState(null), [error, setError] = useState(null)

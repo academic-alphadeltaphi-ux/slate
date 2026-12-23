@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { api } from '../api.js'
 import { Icon } from './Icons.jsx'
+import { fmtToronto } from '../toronto.js'
 import { noteNameOf, isWeekNote } from '../notes.js'
 import ContextMenu from './ContextMenu.jsx'
 import ImportNotes from './ImportNotes.jsx'
@@ -14,7 +15,7 @@ import '../styles/notes.css'
 // the card so a week is recognisable without opening it. The button that starts a new one is the first thing on
 // the page, because a notebook you cannot write in from its own front page is not a notebook.
 // props: { onOpen(path), onOpenCourse(key), onTake() }
-const when = ms => (ms ? new Date(ms).toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric' }) : '')
+const when = ms => (ms ? fmtToronto(ms, { weekday: 'short', month: 'short', day: 'numeric' }) : '')
 const words = n => `${n} word${n === 1 ? '' : 's'}`
 
 export default function Notes({ onOpen, onOpenCourse, onTake }) {

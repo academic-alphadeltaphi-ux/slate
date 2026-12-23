@@ -155,6 +155,9 @@ export function removeDir(relDir) { for (const k of [...pages.keys()]) if (k ===
 // Called by watch.js for every event, own writes included (the index must stay right even when clients are not told).
 export function onEvent(type, rel, kind, ownHash = null) {
   if (DEBUG) console.log('[docs] event', type, kind, rel)
+  // what the boot walk skips, the watcher skips (as server/search.js does): moving CLA 204H1 into Notebooks/_Archive
+  // (2026-10-27) left its 22 transcript hits in search, under a notebook the sidebar no longer has
+  if (rel.split('/').some(s => s.startsWith('.') || s.startsWith('_'))) return
   if (isCache(rel)) {                                                         // our own cache write coming back: not news
     const now = Date.now()
     for (const [k, exp] of ownCache) if (exp <= now) ownCache.delete(k)

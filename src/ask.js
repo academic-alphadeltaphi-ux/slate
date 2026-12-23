@@ -3,6 +3,7 @@
 // registry, `openAsk()` — the one entry point other features use — and the note formatter.
 import { useSyncExternalStore } from 'react'
 import { identityText } from './problems.js'
+import { torontoParts } from './toronto.js'
 
 // A preset is a fixed question in scripts/ask-presets/<name>.md (the server fills {{block}}, {{problem}}, {{page}}).
 // `title` is the bold first line of the saved note; `auto` saves the answer on the page as soon as it finishes.
@@ -79,7 +80,7 @@ export const contextFor = (page, { week } = {}) => fetch(`/api/ask/context?page=
 
 // ---- what the rail says about a turn ------------------------------------------------------------------------------------
 const WD = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'], MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-const when = d => `${WD[d.getDay()]} ${d.getDate()} ${MON[d.getMonth()]} ${d.getFullYear()}, ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`   // Wed 9 Sep 2026, 14:02
+const when = d => { const p = torontoParts(d), [y, m, day] = p.date.split('-').map(Number); return `${WD[new Date(p.date + 'T12:00:00').getDay()]} ${day} ${MON[m - 1]} ${y}, ${p.time.slice(0, 5)}` }   // Wed 9 Sep 2026, 14:02, on Toronto's clock
 export const chipLabel = i => (
   i.kind === 'page' ? `this page${i.handwriting ? ` · ${i.handwriting} handwritten line${i.handwriting === 1 ? '' : 's'}` : ''}` : i.kind === 'course' ? `${i.name} plan` : i.kind === 'week' ? i.name : i.kind === 'problems' ? 'Problems'
     : i.kind === 'transcript' ? `recording${i.minutes ? ` ${i.minutes} min` : ''}${i.tier > 1 ? ` · ${i.name}` : ''}` : i.kind === 'sheet' ? `sheet ${i.name}` : i.kind === 'pdf' ? `${i.name}${i.pages ? ` ${i.pages} p` : ''}` : i.name)

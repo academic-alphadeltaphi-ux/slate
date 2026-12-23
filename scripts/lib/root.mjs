@@ -25,9 +25,23 @@ export const DEFAULT_ROOT = path.join(os.homedir(), 'Desktop', 'Claude OS', 'Not
 
 export const expandHome = p => (typeof p === 'string' && p.startsWith('~') ? path.join(os.homedir(), p.slice(1)) : p)
 
-export function configuredRoot() {
-  try { return expandHome(JSON.parse(fs.readFileSync(CONFIG, 'utf8')).root) || null }
+export function configuredRoot(file = CONFIG) {
+  try { return expandHome(JSON.parse(fs.readFileSync(file, 'utf8')).root) || null }
   catch { return null }
+}
+
+// The live notes (SPEC §20.94): the root the app opens when nothing overrides it, so the config's `root`, else the
+// default. SLATE_ROOT, --root and --notes choose what a process works on; they never make a root live. Only the live
+// notes sync: a copy made for a test or a demo keeps the `.git` (and the remote) of what it copied.
+export const liveRoot = (file = CONFIG) => path.resolve(configuredRoot(file) || DEFAULT_ROOT)
+// Real paths, so a symlink to the folder, or another case of its name on a Mac, is the same folder; a path not on disk
+// is compared as written.
+const real = p => { try { return fs.realpathSync.native(p) } catch { return path.resolve(p) } }
+// → null when `dir` is the live notes root, else why not (one line).
+export function notLiveRoot(dir, { file = CONFIG } = {}) {
+  if (!dir) return 'no notes root was named'
+  const live = liveRoot(file)
+  return real(dir) === real(live) ? null : `${path.resolve(dir)} is not the live notes root (${live})`
 }
 
 // notesRoot(argv) → the absolute notes root. Pass `process.argv` (or any array) and `--root` in it wins.

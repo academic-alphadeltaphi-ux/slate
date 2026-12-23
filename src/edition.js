@@ -12,11 +12,15 @@
 //                 run needs; study sheets are the student's own workflow)
 //   work          Today's work (SPEC §22): the day packed into hours, the timer, the work log. the student's for now — the
 //                 packer and the screen are edition-neutral, the brothers' brain prompt does not yet say `minutes`
+//   studyTime     Study time (SPEC §20.81): his Latent sessions, read off screenshots of their History cards. the student's —
+//                 the brothers do not use Latent, and the pickup reads the Mac's Photos and iCloud Drive
 //   history       git snapshots and the History pane. Off where `git` may be a dialog rather than a command: on a Mac
 //                 without Apple's developer tools /usr/bin/git is a shim that offers to install them (server/devtools.js)
 //   speech        transcription and dictation (parakeet-mlx on Apple Silicon). The Windows kit sets it false, so the
 //                 Transcribe button and the mic never show and the routes answer plainly (SPEC §21.9); on a Mac the
 //                 server still says whether the engine is there.
+//   notesSync     the Mac's half of the notes sync (SPEC §20.88): after each snapshot the app pulls and pushes the notes
+//                 repo, merged by owner, once slate.config.json switches it on. the student's: the brothers have no server
 //   hwr           handwriting recognition. Where it is on, the engine still never builds the Swift helper without the
 //                 developer tools; it falls through to the uv path, which setup installs
 //   budget        'heavy': one long Claude pass reads everything (scripts/brain-prompt.md). 'light': the fetch proposes,
@@ -37,14 +41,14 @@
 export const EDITIONS = {
   full: {
     key: 'full', name: 'slate', short: 'slate',
-    ask: true, sheets: true, history: true, hwr: true, work: true,
+    ask: true, sheets: true, history: true, hwr: true, work: true, studyTime: true, notesSync: true,
     accent: null, crest: null,
     app: 'Slate', bundleId: 'org.slate.notebook', copyright: 'slate', port: 5177, appDir: 'Applications',
     budget: 'heavy', cadenceDays: 1, model: null,
   },
   adphi: {
     key: 'adphi', name: 'Slate for Alpha Delta Phi', short: 'ΑΔΦ · Slate',
-    ask: false, sheets: false, history: false, hwr: true, work: false,
+    ask: false, sheets: false, history: false, hwr: true, work: false, studyTime: false, notesSync: false,
     // Alpha Delta Phi's published palette (alphadeltaphi.org/branding): emerald PMS 357 #185932, gold PMS 113C #ffd65e,
     // sage #bbcec0, cream #fffaea, tan #dbd4c7, with black and white. Two tints are derived for legibility and nothing
     // else: the dark theme's accent is the emerald lifted until it reads on a dark ground, and the light theme's gold is

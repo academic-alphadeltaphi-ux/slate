@@ -74,9 +74,10 @@ sees most. For every class in the brief's `classes` (the next fourteen days) dec
 what you just filed and from the announcements: the reading or slides to go through before a lecture, the problems named
 for a tutorial, work to hand in, a quiz inside its window, the weekly participation of an online course. Add one task per
 concrete thing, attached to its class (a class marked `cancelled` gets none; a `topic` on a class is what it is about);
-add a `due` task for every deadline in the brief within the fortnight that has
-no open task yet. A deadline already past and not handed in gets one task too, its words ending "(late)", level
-crucial: the student decides whether to hand it in late. The brief's `flagged` are the weeks whose topics the student flagged
+add a `due` task for every deadline in the brief's `needs.deadlines` — those within the fortnight with no task yet, open
+or ticked (a task he ticked is done: never write it again). A deadline already past and not handed in gets one task too,
+its words ending "(late)", level crucial: the student decides whether to hand it in late. A deadline `submitted` is in —
+`tickedInSlate` means he ticked it himself, handed in on paper or on another site — and gets no task, late or not. The brief's `flagged` are the weeks whose topics the student flagged
 for review on the week screen: each with its `topics` (a topic and his note; a topic of null is the week as a whole),
 `line` (them in one clause), the `tests` that cover the week and the `task` already written for it. They are his: never
 flag or unflag anything. A week in `needs.review` (a test covers it within ten days, no task yet) gets one task: `kind`

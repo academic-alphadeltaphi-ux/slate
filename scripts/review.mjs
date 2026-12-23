@@ -11,11 +11,13 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
-import { COURSES, WEEK_PAGES, weeks, weekFor, isoOf, localStamp, todayIso, inReadingWeek } from './lib/terms.mjs'
+import { COURSES, WEEK_PAGES, weeks, weekFor, localStamp, todayIso, inReadingWeek } from './lib/terms.mjs'
+import { stampFor, torontoHM, torontoDayOf } from '../src/toronto.js'
 import { THIS as ED } from '../src/edition.js'
 import { notesRoot } from './lib/root.mjs'
 import { sessionsFor, sessionKey } from './lib/sessions.mjs'
 import { readJson, writeAtomic } from './lib/problems.mjs'
+import { hasMarks } from './lib/his.mjs'
 import { standing, neededFor } from '../src/grade.js'
 import { expandMeetings, testsFor, addDays, weekdayOf, daysTo, shortIso } from '../src/calendar.js'
 import { parsePage, parseTasks, newId } from '../server/format.js'
@@ -33,7 +35,7 @@ const DATE = flag('--date', todayIso())                                  // the 
 if (!/^\d{4}-\d{2}-\d{2}$/.test(DATE)) { console.error('--date must be YYYY-MM-DD'); process.exit(2) }
 // The window ends now when the review is about today, else at 18:00 of the day it is about. `SLATE_NOW` pins the clock, so the
 // suite tests the same run on any day — including 13 September, the Sunday its fixture is built around.
-const NOW = process.env.SLATE_NOW ? new Date(process.env.SLATE_NOW) : DATE === todayIso() ? new Date() : new Date(`${DATE}T18:00:00`)
+const NOW = process.env.SLATE_NOW ? new Date(process.env.SLATE_NOW) : DATE === todayIso() ? new Date() : new Date(stampFor(DATE, '18:00'))   // Toronto's 18:00 (SPEC §20.76)
 const TITLE = `Sunday review · ${DATE}`                                   // the file name; ⌘K finds "sunday", ReviewLink the date suffix
 const REL = `Hub/Review/${TITLE}.md`
 // The one line the Claude pass replaces. scripts/review-prompt.md quotes it byte for byte (scripts/test-review.mjs checks).
@@ -50,8 +52,8 @@ const reserved = n => n.startsWith('.') || n.startsWith('_')
 
 // ---- formatting (own helpers, so the page reads the same on every Node/ICU) ---------------------------------------------
 const fmtDay = iso => `${weekdayOf(iso)}, ${shortIso(iso)}`                                     // 'Tue, Sep 15'
-const fmtDate = d => fmtDay(isoOf(d))
-const fmtStamp = d => { const h = d.getHours(), m = String(d.getMinutes()).padStart(2, '0'); return `${fmtDate(d)}, ${h % 12 || 12}:${m} ${h < 12 ? 'a.m.' : 'p.m.'}` }
+const fmtDate = d => fmtDay(torontoDayOf(d))                                                    // an instant, on Toronto's clock
+const fmtStamp = d => { const [h, m] = torontoHM(d).split(':').map(Number); return `${fmtDate(d)}, ${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'a.m.' : 'p.m.'}` }
 const longDate = iso => { const [y, m, d] = iso.split('-').map(Number); return `${d} ${MONTHS_LONG[m - 1]} ${y}` }
 const inDays = n => (n === 0 ? 'today' : n === 1 ? 'tomorrow' : n === -1 ? 'yesterday' : n < 0 ? `${-n} days ago` : `in ${n} days`)
 const count = (k, s, p = s + 's') => `${k} ${k === 1 ? s : p}`
@@ -87,8 +89,8 @@ function firstWindow() {
   // The first review has nothing to tile from. The restructure stamps every page and file with the same day, so a whole
   // week from Monday 00:00 would list the entire notebook as "landed"; the sync's run of the day before is the honest start.
   const lr = asDate(sync?.lastRun)
-  if (lr) { if (isoOf(lr) >= DATE) lr.setDate(lr.getDate() - 1); if (NOW - lr <= WINDOW_MAX_DAYS * 864e5 && lr < NOW) return { since: localStamp(lr), from: 'the sync run of the day before' } }
-  const mon = thisWeek ? new Date(`${thisWeek.monday}T00:00:00`) : new Date(NOW.getTime() - 7 * 864e5)
+  if (lr) { if (torontoDayOf(lr) >= DATE) lr.setTime(lr.getTime() - 864e5); if (NOW - lr <= WINDOW_MAX_DAYS * 864e5 && lr < NOW) return { since: localStamp(lr), from: 'the sync run of the day before' } }
+  const mon = thisWeek ? new Date(stampFor(thisWeek.monday, '00:00')) : new Date(NOW.getTime() - 7 * 864e5)
   return { since: localStamp(mon), from: thisWeek ? 'Monday' : 'seven days back' }
 }
 const prevUntil = await previousUntil()
@@ -257,7 +259,7 @@ function standingLine(key, info) {
   const st = standing(info.grading, scores)
   if (st.best?.grade == null) return 'nothing graded yet'
   const need = neededFor(info.grading, scores, 80)
-  return `${st.best.grade.toFixed(1)}% (${st.letter}) with ${st.best.weightKnown}% of the course written · ${st.best.name}` + (need == null ? '' : need === Infinity ? ' · A- no longer reachable' : need <= 0 ? ' · A- is locked in' : ` · need ${need.toFixed(0)} on the rest for A-`)
+  return `${st.best.grade.toFixed(1)}% (${st.letter})${st.best.bonus ? `, ${Math.round(st.best.bonus * 100) / 100} of it bonus,` : ''} with ${st.best.weightKnown}% of the course written · ${st.best.name}` + (need == null ? '' : need === Infinity ? ' · A- no longer reachable' : need <= 0 ? ' · A- is locked in' : ` · need ${need.toFixed(0)} on the rest for A-`)
 }
 const testsByCourse = Object.fromEntries(Object.keys(COURSES).map(k => [k, testsFor(k, hub, DATE)]))
 const testLine = t => `${bold(t.course)} ${t.title} — ${fmtDay(t.date)} · ${inDays(t.inDays)}${t.window?.label ? ` · ${t.window.label}${t.window.assumed ? ' (assumed)' : ''}` : ''}`
@@ -344,7 +346,7 @@ const md = [
 // ---- keep what the student or Claude already wrote on today's page ------------------------------------------------------------
 const pagePath = path.join(DIR, `${TITLE}.md`)
 const oldText = await fs.readFile(pagePath, 'utf8').catch(() => ''), old = parsePage(oldText)
-const inked = ((await readJson(path.join(DIR, `${TITLE}.blocks.json`), { elements: [] })).elements || []).some(e => e?.type === 'ink')
+const inked = await hasMarks(pagePath)   // ink, or anything else he put on it (SPEC §20.129)
 if (oldText && (old.blocks.length > 2 || inked)) {
   summary.kept = true
   const oldPlan = /## Plan\n+([\s\S]*?)\s*$/.exec(old.blocks[0]?.md || '')?.[1]?.trim()

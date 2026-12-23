@@ -21,6 +21,7 @@ import { COURSES, weeks, WEEK_PAGES, localStamp, todayIso } from './lib/terms.mj
 import { notesRoot } from './lib/root.mjs'
 import { parsePage, joinPage, newId } from '../server/format.js'
 import { readJson, writeAtomic, patchFrontmatterRaw, PROBLEMS_JSON } from './lib/problems.mjs'
+import { readTicked } from './lib/ticked.mjs'
 import { buildPlan, mergeContainer, findPlanBlock, renderNextPage, groupKey, HORIZON_DAYS, PLAN_HEADING, VIDEO_RE } from '../src/plan.js'
 import { guardFlags } from './lib/argv.mjs'
 
@@ -101,7 +102,9 @@ async function gather() {
       if (tagsOf(page.frontmatter).includes('quercus')) generalPages[courseKey].push({ title, body: textOf(page), at: stampOf(text, page.frontmatter) })
     }
   }
-  return { today: TODAY, days: DAYS, announcements, hub, calendar, sheets, planPages, problemsPages, topicPages, lectures, recordings, sheetPages, weekPages, generalPages, present: new Set(present), state, reg, brain }
+  // what he ticked before a task's Plan page was written (SPEC §20.74): the line is ticked when the page is
+  const ticked = (await readTicked(ROOT)).rows
+  return { today: TODAY, days: DAYS, announcements, hub, calendar, sheets, planPages, problemsPages, topicPages, lectures, recordings, sheetPages, weekPages, generalPages, present: new Set(present), state, reg, brain, ticked }
 }
 
 // ---- pages (--pages) -------------------------------------------------------------------------------------------------
@@ -135,7 +138,7 @@ async function applyPage(spec, state) {
   let i = findPlanBlock(blocks, reg?.blockId)
   if (i < 0) { blocks.push({ id: freshId(blocks), md: PLAN_HEADING }); i = blocks.length - 1 }
   const before = blocks[i].md
-  const { md, generated, ticked } = mergeContainer(before, spec.groups, reg?.generated || {}, reg?.auto || {})
+  const { md, generated, ticked, renamed } = mergeContainer(before, spec.groups, reg?.generated || {}, reg?.auto || {})
   blocks[i].md = md
   const tags = tagsOf(parsed.frontmatter)
   const fmRaw = exists
@@ -148,6 +151,12 @@ async function applyPage(spec, state) {
   // What the pass ticked for him (SPEC §20.69), kept for good: a line in here is never ticked again, so his untick stands.
   // A dry run records nothing — the tick was not written.
   const auto = { ...(reg?.auto || {}) }
+  // a group that took another heading (a class Claude says is another kind that day, SPEC §20.93) has that memory under it
+  // too; the old key stays (the merge with the file below would bring it back anyway) and names the same lines
+  for (const r of renamed) {
+    const from = groupKey(r.from) + '|', to = groupKey(r.to) + '|'
+    for (const k of Object.keys(auto)) if (k.startsWith(from)) auto[to + k.slice(from.length)] ??= auto[k]
+  }
   if (!DRY) for (const t of ticked) auto[`${groupKey(t.group)}|${t.key}`] = { at: localStamp(), why: t.why }
   state.pages[spec.path] = { headerHash: owned ? sha1(blocks[0].md) : null, blockId: blocks[i].id, generated, ...(Object.keys(auto).length ? { auto } : {}), at: changed ? localStamp() : (reg?.at || localStamp()) }   // once the student edits the header it is his: no hash, never rewritten
   return { page: spec.path, created: !exists, changed, headerRewritten, tasks: spec.groups.reduce((n, g) => n + g.tasks.length, 0), added: Math.max(0, added), ticked: ticked.map(t => ({ ...t, text: t.text.split(' → ')[0] })) }
@@ -183,7 +192,8 @@ if (PAGES) {
   for (const spec of pageSpecs) {
     const r = await applyPage(spec, inputs.state)
     if (r.changed) pagesWritten++
-    for (const t of r.ticked) autoTicked.push({ course: COURSES[spec.courseKey]?.code || spec.courseKey, page: spec.path, task: t.text, why: t.why })
+    // his own tick, carried to the page now that it is written, is not news for the morning note
+    for (const t of r.ticked) if (!/^you ticked it/.test(t.why || '')) autoTicked.push({ course: COURSES[spec.courseKey]?.code || spec.courseKey, page: spec.path, task: t.text, why: t.why })
     log(`  ${spec.courseKey} ${spec.week.label}: ${r.created ? 'created' : r.changed ? 'merged' : 'unchanged'} · ${r.tasks} task(s)${r.added ? ` +${r.added}` : ''}${r.ticked.length ? ` · ticked ${r.ticked.length}` : ''}${r.headerRewritten && !r.created ? ' · header' : ''}${DRY ? ' (dry run)' : ''}`)
     for (const t of r.ticked) log(`    ticked: ${t.text} — ${t.why}`)
   }

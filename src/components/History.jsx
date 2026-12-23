@@ -5,6 +5,7 @@ import { createRenderer } from '../editor/markdown.js'
 import TextBlock from './TextBlock.jsx'
 import { useDialog } from './Dialog.jsx'
 import { Icon } from './Icons.jsx'
+import { TZ } from '../toronto.js'
 import '../styles/history.css'
 
 // The version-history sheet (SPEC §20.10): the snapshots that touched this page (left), the selected version
@@ -16,7 +17,7 @@ import '../styles/history.css'
 // the dialog makes ("saved and snapshotted first") holds, or nothing on the page changes.
 // props: { page: <the left pane's page>, canvasRef: <its Canvas handle>, onClose, onRestored? }
 const DOC_TYPES = new Set(['image', 'file', 'media', 'pdf'])
-const when = s => (s ? new Date(s * 1000).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '…')
+const when = s => (s ? new Date(s * 1000).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', timeZone: TZ }) : '…')
 const nameOf = src => { try { return decodeURIComponent(String(src || '').split('/').pop()) } catch { return String(src || '').split('/').pop() } }
 const bodyOf = blocks => (blocks || []).map(b => b.md || '').join('\n\n')
 

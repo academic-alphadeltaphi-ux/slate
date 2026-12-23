@@ -7,9 +7,9 @@
 import fs from 'node:fs/promises'
 import fsSync from 'node:fs'
 import path from 'node:path'
-import { WIN, safeName as platformSafeName } from './lib/platform.mjs'
+import { WIN, safeName as platformSafeName, onDiskName, caseKey } from './lib/platform.mjs'
 import os from 'node:os'
-import { COURSES, TERMS, weeks, weekFor, short, todayIso, localStamp } from './lib/terms.mjs'
+import { COURSES, TERMS, weeks, weekFor, short, todayIso, localStamp, whereOn } from './lib/terms.mjs'
 import { notesRoot } from './lib/root.mjs'
 import { SHEETS_DIR, isScratchDir } from './lib/sessions.mjs'
 import { scoresFromAssignments } from '../src/grade.js'
@@ -21,7 +21,8 @@ import { requireQuercusAuth } from './lib/quercus-auth.mjs'
 import { fetchSafe, NET_DOWN } from './lib/net.mjs'
 import { acquireLock } from './lib/brain.mjs'
 import { bucketFor, FOLDER, headingFor, pageWeek, fileWeek, ownWeeks } from './lib/filing.mjs'
-import { whereOf } from './lib/move.mjs'
+import { whereOf, movePage } from './lib/move.mjs'
+import { hasMarks } from './lib/his.mjs'
 import { VIDEO_RE } from '../src/plan.js'
 import { isMyMedia, mymediaId, mymediaIn, download as fetchMyMedia, humanDuration } from './lib/mymedia.mjs'
 import { createHash } from 'node:crypto'
@@ -105,6 +106,8 @@ async function getAll(p, quiet = false) {
   }
   return out
 }
+const HIS_NOTE = 'changed on Quercus; not rewritten because it has your notes', UNSURE_NOTE = 'changed on Quercus; not rewritten because slate cannot tell whether you wrote on it'
+const LINKS_LINE = /^(?:# Links|_Every external link in the course modules, rewritten each sync\._|- \[.*\]\(.*\) · .*|\s*)$/
 const hashOf = s => createHash('sha1').update(String(s)).digest('hex').slice(0, 16)
 // Minimal HTML → markdown for announcement and page bodies.
 const decode = s => s.replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
@@ -130,6 +133,9 @@ const TEST_RE = /(?<!pre-?)\b(?:test|exam(?:ination)?|midterm)(?:s|\d+)?\b/i
 
 // ---- announcements: subpages, index, week links ------------------------------------------------
 const annTitle = (postedAt, title) => `${localIso(postedAt)} ${safeName(title.trim())}`.slice(0, 100).trim()
+// The name an announcement's page gets when others hold `taken` (names through caseKey; this one joins them): one title used
+// twice on one day, or two long titles cut to the same name, are two announcements (SPEC §20.134).
+const annName = (base, taken) => { let t = base; for (let i = 2; taken.has(caseKey(t)); i++) t = `${base} (${i})`; taken.add(caseKey(t)); return t }
 const MONTHS_RE = /\b(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b/gi
 const MONTH_N = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12 }
 // The term weeks an announcement talks about, from the dates it mentions ("Tuesday, September 15").
@@ -145,33 +151,45 @@ function weeksMentioned(term, text) {
 // A line on the week's page pointing at the announcement, once.
 async function linkWeek(nb, w, title) {
   const pagePath = path.join(nb, w.term, `${w.label}.md`)
+  if (await hasMarks(pagePath)) { log(`  ${w.label} has something of yours on it: no line for "${title}"`); return }
   let md = (await exists(pagePath)) ? await fs.readFile(pagePath, 'utf8') : `---\ncreated: "${localStamp()}"\nkind: "notes"\n---\n# Week ${w.n} · ${w.span}\n`
   const line = `- [[${title}]]`
   if (md.includes(line)) return
   md = /^## From announcements/m.test(md) ? md.replace(/(^## From announcements\n)/m, `$1${line}\n`) : md.trimEnd() + `\n\n## From announcements\n${line}\n`
   await write(pagePath, md)
 }
-async function writeAnnouncementIndex(course, nb) {
+// `split`: the page is the old single one, whose announcements have just become subpages.
+const INDEX_LINE = /^(?:# .* — Announcements|_Synced .*_|- \[\[.*\]\]|- Nothing posted yet\.|\s*)$/
+async function writeAnnouncementIndex(course, nb, split = false) {
   const subDir = path.join(nb, 'Announcements', 'Announcements')
   const titles = ((await exists(subDir)) ? (await fs.readdir(subDir)).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3)) : []).sort().reverse()
   await writeJson(path.join(subDir, '_slate.json'), { order: titles })
   await writeJson(path.join(nb, 'Announcements', '_slate.json'), { order: ['Announcements'], label: 'One subpage per announcement, newest first. Synced every morning.' })
-  await write(path.join(nb, 'Announcements', 'Announcements.md'), `---\nkind: "admin"\n---\n# ${course} — Announcements\n\n_Synced ${today}. One page per announcement, newest first; open them below or in the page list._\n\n${titles.length ? titles.map(t => `- [[${t}]]`).join('\n') : '- Nothing posted yet.'}\n`)
+  const index = path.join(nb, 'Announcements', 'Announcements.md'), old = await fs.readFile(index, 'utf8').catch(() => '')
+  // Anything of his on it, and it stays as it is (SPEC §20.129): every announcement is a page of its own in the list anyway.
+  if (await hasMarks(index) || (!split && !bodyOf(old).split('\n').every(l => INDEX_LINE.test(l)))) { log('  the announcement index has your notes, left alone'); return }
+  await write(index, `---\nkind: "admin"\n---\n# ${course} — Announcements\n\n_Synced ${today}. One page per announcement, newest first; open them below or in the page list._\n\n${titles.length ? titles.map(t => `- [[${t}]]`).join('\n') : '- Nothing posted yet.'}\n`)
 }
-// One-time: the old single Announcements page (## blocks) becomes one subpage per announcement.
-async function migrateAnnouncements(course, nb, info) {
+// One-time: the old single Announcements page (## blocks) becomes one subpage per announcement. → true when it was split.
+// `anns`: what Quercus lists, for the day of a block that has lost its date line.
+async function migrateAnnouncements(course, nb, info, anns) {
   const annDir = path.join(nb, 'Announcements'), indexPath = path.join(annDir, 'Announcements.md'), subDir = path.join(annDir, 'Announcements')
-  if (!(await exists(indexPath)) || (await exists(subDir))) return
+  if (!(await exists(indexPath)) || (await exists(subDir)) || (await hasMarks(indexPath))) return false
   const md = await fs.readFile(indexPath, 'utf8')
-  const parts = md.split(/^## /m).slice(1); if (!parts.length) return
+  const parts = md.split(/^## /m).slice(1); if (!parts.length) return false
   const sidecar = await readJson(path.join(annDir, 'Announcements.blocks.json'), { version: 1, elements: [] })
   const assets = (await exists(path.join(annDir, 'Announcements.assets'))) ? await fs.readdir(path.join(annDir, 'Announcements.assets')) : []
-  for (const part of parts) {
+  const blocks = parts.map(part => {
     const [titleLine, ...rest] = part.split('\n')
     const meta = /^_(\d{4}-\d{2}-\d{2}) · (.*)_$/.exec((rest[0] || '').trim())
-    const date = meta?.[1] || today, author = meta?.[2] || ''
-    const body = rest.slice(meta ? 1 : 0).join('\n').replace(/\n---\s*$/, '').trim()
-    const title = annTitle(date + 'T12:00:00', titleLine), wks = weeksMentioned(info.term, titleLine + '\n' + body)
+    const date = meta?.[1] || localIso(anns.find(a => a.title.trim() === titleLine.trim())?.posted_at) || today
+    return { titleLine, date, author: meta?.[2] || '', body: rest.slice(meta ? 1 : 0).join('\n').replace(/\n---\s*$/, '').trim() }
+  })
+  // The page is newest first, and the plain name goes to the oldest of a title and day (SPEC §20.134).
+  const taken = new Set()
+  for (const b of [...blocks].reverse()) b.title = annName(annTitle(b.date + 'T12:00:00', b.titleLine), taken)
+  for (const { titleLine, date, author, body, title } of blocks) {
+    const wks = weeksMentioned(info.term, titleLine + '\n' + body)
     await write(path.join(subDir, title + '.md'), `---\ncreated: "${date}T12:00:00-04:00"\nkind: "admin"\ntags: ["announcement"]\n---\n# ${titleLine.trim()}\n\n_${date} · ${author}_${wks.length ? `\n\nConcerns ${wks.map(w => `[[${w.label}]]`).join(', ')}.` : ''}\n\n${body}\n`)
     for (const w of wks) await linkWeek(nb, w, title)
     for (const name of assets) if (body.includes(name)) {
@@ -185,9 +203,10 @@ async function migrateAnnouncements(course, nb, info) {
     }
   }
   log(`  migrated ${parts.length} announcement(s) into subpages`)
-  if (DRY) return
+  if (DRY) return true
   if (sidecar.elements.length) await writeJson(path.join(annDir, 'Announcements.blocks.json'), sidecar); else await fs.rm(path.join(annDir, 'Announcements.blocks.json'), { force: true })
   await fs.rmdir(path.join(annDir, 'Announcements.assets')).catch(() => { })
+  return true
 }
 
 // ---- one sync at a time ------------------------------------------------------------------------
@@ -240,6 +259,7 @@ let ME = null   // who the key is: a forum post is found by its author (SPEC §2
 state.videos ||= {}   // added 2026-09-18 with MyMedia downloads; absent from older state files
 state.sheets ||= {}
 state.pages ||= {}
+state.links ||= {}   // course → { bodyHash, listed }: the Links page as the sync wrote it, and the list it last saw (SPEC §20.129)
 const prevRun = state.lastRun
 const prevHub = await readJson(path.join(HUB, '_hub.json'), null)
 const hub = { updatedAt: stamp(), courses: [], deadlines: [], tests: [], grades: { current: [], recent: [] }, handedIn: [], news: [], files: [], sheets: [], pages: [], errors }
@@ -249,6 +269,9 @@ const openLinks = courseKey => [...(prevPlan?.meetings || []).filter(m => m.cour
   .filter(t => t && !t.done && !t.stale).map(t => t.claude?.link || / → (https?:\/\/\S+)/.exec(String(t.text || ''))?.[1]).filter(Boolean)
 const SITE = API.replace(/\/api\/v1\/?$/, '')
 const today = todayIso()
+// SLATE_VIDEO_MS: how long one run may spend on videos. The brothers' runs set it, because a run is stopped at four minutes and a
+// term of lecture videos is 4.6 GB (SPEC §21.18): what does not fit comes with the next checks, and everything else comes now.
+const VIDEO_MS = Number(process.env.SLATE_VIDEO_MS ?? NaN), videosLater = new Set(); let videoSpent = 0
 // A hand-in stays a deadline after its day until Quercus says it is in (SPEC §20.54): back to the start of the term.
 const SINCE = (() => { const starts = Object.values(TERMS).map(t => t.start).sort(); return starts.filter(s => s <= today).pop() || starts[0] })()
 const inbox = await readJson(INBOX, { version: 1, items: {} }); inbox.items ||= {}
@@ -314,37 +337,128 @@ process.on('SIGTERM', () => {
   process.exit(143)
 })
 
+// Files already in a course's notebook (imported earlier) count as seen: a Desktop file by its name, a Quercus file by its
+// name and its size. By name alone a professor's second "Slides.pdf" — next week's, another folder, another id — read as
+// the first one and was never fetched. `[\\/]`: on a PC the path says `.assets\`, and the Set stayed empty there. What
+// already waits in the inbox, or was set aside there, is not fetched again as a second page (SPEC §20.37).
+async function knownFiles(course, nb) {
+  const have = new Map()   // file name, lower case → the sizes it has here
+  const walk = async d => { for (const e of await fs.readdir(d, { withFileTypes: true }).catch(() => [])) { const q = path.join(d, e.name); if (e.isDirectory()) await walk(q); else if (/\.assets[\\/]/.test(q)) { const n = e.name.toLowerCase(); have.set(n, (have.get(n) || new Set()).add((await fs.stat(q).catch(() => null))?.size ?? null)) } } }
+  await walk(nb)
+  if (BRAIN) { await walk(path.join(HUB, 'Inbox', course)); await walk(path.join(HUB, 'Inbox', 'Ignored', course)) }
+  return have
+}
+// The Desktop course folder (~/Desktop/<course>): recordings and files the student drops there by hand, for every course, one
+// with no Quercus course yet included (SPEC §20.114). `have`: knownFiles(course, nb).
+async function desktopIntake(course, info, nb, have) {
+  // Copied, never moved; filed by scripts/lib/filing.mjs, the same classifier the Quercus files use.
+  // SLATE_DESKTOP_DIR: a shadow morning reads its copy of the Desktop folders (SPEC §20.87); unset, the real ~/Desktop.
+  const desk = path.join(process.env.SLATE_DESKTOP_DIR || path.join(os.homedir(), 'Desktop'), course)
+  const deskFiles = []
+  // `Study sheets/` in a Desktop course folder is slate's own output (SPEC 18.4). Walking into it
+  // would copy every sheet back in as a Lectures page on the next run. A `<Set> — work/` folder is a skill's scratch.
+  const walkDesk = async d => { for (const e of await fs.readdir(d, { withFileTypes: true }).catch(() => [])) { if (e.name.startsWith('.') || e.name === SHEETS_DIR || (e.isDirectory() && isScratchDir(e.name))) continue; const q = path.join(d, e.name); if (e.isDirectory()) await walkDesk(q); else if (!/\.md$/i.test(e.name)) deskFiles.push(q) } }
+  await walkDesk(desk)
+  for (const q of deskFiles) {
+    const name = path.basename(q)
+    if (have.has(name.toLowerCase()) || have.has(safeName(name).toLowerCase()) || state.files['desk:' + q]) continue
+    const st = await fs.stat(q)
+    const rel = path.relative(desk, q), dm = /(\d{2}):(\d{2}):(\d{4})/.exec(rel)
+    if (BRAIN) {
+      // Claude as the brain (SPEC §20.37): the copy waits in the inbox; Claude decides the week and the folder. A Desktop copy
+      // of a document the Quercus fetch brought this very run is the same document, not a second page.
+      if (Object.values(state.files).some(v => v?.courseKey === course && v.inbox && String(v.name || '').toLowerCase() === name.toLowerCase())) continue
+      const media = /\.(mp4|mov|webm|m4a|mp3|wav|aac|ogg|flac|aiff|caf)$/i.test(name), dir = path.join(HUB, 'Inbox', course)
+      const title = await freeTitle(dir, safeName(name.replace(/\.[^.]+$/, '')), name), pageRel = `Hub/Inbox/${course}/${title}.md`
+      log(`  desktop: ${rel} → the inbox`)
+      state.files['desk:' + q] = { name, courseKey: course, inbox: pageRel, from: rel, at: today }
+      hub.files.push({ course: info.code, courseKey: course, name, page: pageRel, where: 'Inbox', module: 'Desktop folder' })
+      wait('d-' + newId(), { kind: 'desktop', courseKey: course, title, page: pageRel, name, from: rel, posted: localIso(st.mtime) })
+      if (DRY) continue
+      const sp = await spelled(dir, title), assets = path.join(dir, sp.assets), file = await onDiskName(assets, safeName(name))
+      await fs.mkdir(assets, { recursive: true }); await fs.copyFile(q, path.join(assets, file))
+      const md = path.join(dir, `${sp.title}.md`)
+      if (!(await exists(md))) await write(md, `---\ncreated: "${localStamp(st.mtime)}"\nkind: "notes"\ntags: ["desktop"]\n---\n# ${title}\n\n_From the Desktop folder · ${rel}_\n`)
+      const sidecarPath = path.join(dir, sp.sidecar), sidecar = await readJson(sidecarPath, { version: 1, elements: [] })
+      sidecar.elements.push({ id: newId(), type: media ? 'media' : /\.(png|jpe?g|gif|webp|svg)$/i.test(name) ? 'image' : 'file', src: `${sp.assets}/${file}`, size: st.size })
+      await writeJson(sidecarPath, sidecar)
+      const meta = await readJson(path.join(dir, '_slate.json'), { order: [] })
+      if (!meta.order.includes(title)) { meta.order.push(title); await writeJson(path.join(dir, '_slate.json'), meta) }
+      continue
+    }
+    const when = dm ? `${dm[3]}-${dm[1]}-${dm[2]}` : st.mtime
+    const w = weekFor(info.term, when)
+    const bucket = bucketFor(name)
+    const media = /\.(mp4|mov|webm|m4a|mp3|wav|aac|ogg|flac|aiff|caf)$/i.test(name)   // a recording: a notes page with a player; anything else a lecture page
+    const section = bucket === 'admin' ? 'General' : w ? `${w.dir}/${FOLDER[bucket] || 'Lectures'}` : 'General'
+    const dir = path.join(nb, section), sp = await spelled(dir, safeName(name.replace(/\.[^.]+$/, ''))), title = sp.title
+    log(`  desktop: ${rel} → ${section}/${title}`)
+    state.files['desk:' + q] = { name, section, title, at: today }
+    hub.files.push({ course: info.code, courseKey: course, name, page: `${course}/${section}/${title}.md`, where: section.split('/').slice(-2).join(' · '), module: 'Desktop folder' })
+    if (DRY) continue
+    const assets = path.join(dir, sp.assets), file = await onDiskName(assets, safeName(name))
+    await fs.mkdir(assets, { recursive: true }); await fs.copyFile(q, path.join(assets, file))
+    const md = path.join(dir, `${title}.md`)
+    if (!(await exists(md))) await write(md, `---\ncreated: "${localStamp(st.mtime)}"\nkind: "${media ? 'notes' : 'lecture'}"\ntags: ["desktop"]\n---\n# ${title}\n\n_From the Desktop folder · ${rel}_\n`)
+    const sidecarPath = path.join(dir, sp.sidecar), sidecar = await readJson(sidecarPath, { version: 1, elements: [] })
+    sidecar.elements.push({ id: newId(), type: media ? 'media' : /\.(png|jpe?g|gif|webp|svg)$/i.test(name) ? 'image' : 'file', src: `${sp.assets}/${file}`, size: st.size })
+    await writeJson(sidecarPath, sidecar)
+    const meta = await readJson(path.join(dir, '_slate.json'), { order: [] })
+    if (!meta.order.includes(title)) { meta.order.push(title); await writeJson(path.join(dir, '_slate.json'), meta) }
+  }
+}
+
 for (const [course, info] of Object.entries(COURSES)) {
   const cid = info.id, nb = path.join(ROOT, course)
   log(`\n${course}`)
   const entry = { key: course, code: info.code, name: info.name, color: info.color, meets: info.meets, professor: info.professor || '', url: info.url || '', meetings: info.meetings || [], term: info.term, grade: null, nextDeadline: null, week: weekFor(info.term, today)?.label || null, weekPage: (w => (w ? `${course}/${w.dir}.md` : null))(weekFor(info.term, today)) }
+  // A course with no Quercus course yet (`id: null`, SPEC §20.114) keeps its timetable in the hub and fetches nothing from
+  // Quercus, but what the student drops in its Desktop folder still comes in
+  if (!cid) { log('  no Quercus course yet: the timetable, and its Desktop folder'); await desktopIntake(course, info, nb, await knownFiles(course, nb)); hub.courses.push(entry); continue }
   // Announcements: one subpage each under Announcements/Announcements/, an index page listing them
   // newest first, files that an announcement carries or links on that announcement's page, and a
   // link from every week the announcement talks about.
-  const annDir = path.join(nb, 'Announcements'), subDir = path.join(annDir, 'Announcements'), indexPath = path.join(annDir, 'Announcements.md')
-  await migrateAnnouncements(course, nb, info)
+  const subDir = path.join(nb, 'Announcements', 'Announcements')
   const anns = (await getAll(`/courses/${cid}/discussion_topics?only_announcements=true&per_page=50`)) || []
-  const existingSubs = (await exists(subDir)) ? (await fs.readdir(subDir)).filter(f => f.endsWith('.md')).map(f => f.slice(0, -3)) : []
-  for (const a of anns) if (!state.announcements[a.id] && existingSubs.some(t => t.endsWith(' ' + safeName(a.title.trim())))) state.announcements[a.id] = { title: a.title, at: a.posted_at, seeded: true }
-  const fresh = anns.filter(a => !state.announcements[a.id]).sort((a, b) => new Date(b.posted_at) - new Date(a.posted_at))
+  const split = await migrateAnnouncements(course, nb, info, anns)
+  // One is there already by its id, or by the page that is its own: its day and its title, which are the page's name (SPEC
+  // §20.134). By its title alone, one that repeated an earlier title got no page and no word of it anywhere. Oldest first, so
+  // of two with one name the first keeps it; a page is another's when that one is recorded and still on Quercus. One recorded
+  // and gone from Quercus was posted again: the page is the new one's too, unless the new one says something else.
+  const subs = new Map((await fs.readdir(subDir).catch(() => [])).filter(f => f.endsWith('.md')).map(f => [caseKey(f.slice(0, -3)), f.slice(0, -3)]))
+  const taken = new Set(anns.map(a => state.announcements[a.id]).filter(Boolean).map(r => caseKey(r.page || annTitle(r.at, r.title))))
+  const listed = new Set(anns.map(a => String(a.id))), gone = new Set(Object.entries(state.announcements).filter(([id, r]) => !listed.has(id) && r?.at && r.title).map(([, r]) => caseKey(r.page || annTitle(r.at, r.title))))
+  const flat = s => s.replace(/\s+/g, ' ').trim(), says = async (page, a) => flat(await fs.readFile(path.join(subDir, page + '.md'), 'utf8')).includes(flat(htmlToMd(a.message)))
+  const fresh = []   // newest first
+  for (const a of anns.filter(a => !state.announcements[a.id]).sort((a, b) => new Date(a.posted_at) - new Date(b.posted_at) || a.id - b.id)) {
+    const base = annTitle(a.posted_at, a.title)
+    let title = annName(base, taken), there = subs.get(caseKey(title))
+    while (there && gone.has(caseKey(title)) && !(await says(there, a))) there = subs.get(caseKey(title = annName(base, taken)))
+    if (there) state.announcements[a.id] = { title: a.title, at: a.posted_at, page: there, seeded: true }
+    else fresh.unshift({ a, title })
+  }
   const annFiles = new Map()   // file id → announcement subpage title, so body links land on that page
   const bare = n => safeName(String(n || '').replace(/\.[^.]+$/, ''))
-  for (const a of fresh) {
-    const title = annTitle(a.posted_at, a.title), body = htmlToMd(a.message)
+  for (const { a, title } of fresh) {
+    const body = htmlToMd(a.message)
     // With Claude as the brain no date in the text decides a week: Claude links the announcement to its weeks, and a file it
     // carries waits in the inbox as a page of its own, named from here (SPEC §20.37).
     const wks = BRAIN ? [] : weeksMentioned(info.term, a.title + '\n' + body)
     const attached = BRAIN ? (a.attachments || []).map(at => bare(at.display_name)) : []
-    await write(path.join(subDir, title + '.md'), `---\ncreated: "${localStamp(new Date(a.posted_at))}"\nkind: "admin"\ntags: ["announcement"]\n---\n# ${a.title.trim()}\n\n_${localIso(a.posted_at)} · ${a.user_name || a.author?.display_name || ''}_${wks.length ? `\n\nConcerns ${wks.map(w => `[[${w.label}]]`).join(', ')}.` : ''}\n\n${body}\n${attached.length ? `\nAttached: ${attached.map(t => `[[${t}]]`).join(', ')}\n` : ''}`)
+    const annPage = path.join(subDir, title + '.md'), annText = `---\ncreated: "${localStamp(new Date(a.posted_at))}"\nkind: "admin"\ntags: ["announcement"]\n---\n# ${a.title.trim()}\n\n_${localIso(a.posted_at)} · ${a.user_name || a.author?.display_name || ''}_${wks.length ? `\n\nConcerns ${wks.map(w => `[[${w.label}]]`).join(', ')}.` : ''}\n\n${body}\n${attached.length ? `\nAttached: ${attached.map(t => `[[${t}]]`).join(', ')}\n` : ''}`
+    // No page has this name, but a layout of his with no text beside it could: then nothing is written under it (SPEC §20.129)
+    if (await keptWhy(annPage, await fs.readFile(annPage, 'utf8').catch(() => ''), null, bodyOf(annText))) log(`  an announcement's page is already there, left alone: ${title}`)
+    else await write(annPage, annText)
+    // Recorded before its files are fetched: a sync stopped among them left a page the next run took for known (SPEC §20.134)
+    state.announcements[a.id] = { title: a.title, at: a.posted_at, page: title }
+    hub.news.push({ course: info.code, courseKey: course, title: a.title.trim(), at: a.posted_at, page: `${course}/Announcements/Announcements/${title}.md`, weeks: wks.map(w => w.label) })
+    if (BRAIN) wait('a-' + a.id, { kind: 'announcement', courseKey: course, title: a.title.trim(), page: `${course}/Announcements/Announcements/${title}.md`, posted: localIso(a.posted_at), quercus: a.html_url || null })
     for (const w of wks) await linkWeek(nb, w, title)
     for (const at of a.attachments || []) {
       if (BRAIN) await addFile(course, nb, null, bare(at.display_name), at.id, at.display_name, at.url, at.size, { inbox: true, module: 'announcement', from: title, posted: localIso(a.posted_at) })
       else await addFile(course, nb, 'Announcements/Announcements', title, at.id, at.display_name, at.url, at.size, { card: true })
     }
     for (const m of (a.message || '').matchAll(/\/courses\/(\d+)\/files\/(\d+)/g)) if (m[1] === String(cid)) annFiles.set(Number(m[2]), title)
-    state.announcements[a.id] = { title: a.title, at: a.posted_at }
-    hub.news.push({ course: info.code, courseKey: course, title: a.title.trim(), at: a.posted_at, page: `${course}/Announcements/Announcements/${title}.md`, weeks: wks.map(w => w.label) })
-    if (BRAIN) wait('a-' + a.id, { kind: 'announcement', courseKey: course, title: a.title.trim(), page: `${course}/Announcements/Announcements/${title}.md`, posted: localIso(a.posted_at), quercus: a.html_url || null })
   }
   for (const [fid, title] of annFiles) {
     if (state.files[fid]) continue
@@ -353,20 +467,13 @@ for (const [course, info] of Object.entries(COURSES)) {
     else await addFile(course, nb, 'Announcements/Announcements', title, f.id, f.display_name, f.url, f.size, { card: true })
   }
   if (fresh.length) log(`  ${fresh.length} new announcement(s)`)
-  await writeAnnouncementIndex(course, nb)
+  await writeAnnouncementIndex(course, nb, split)
   // Files in modules → one page per file in the week the file was published; syllabus-like names → General.
   const mods = (await getAll(`/courses/${cid}/modules?include[]=items&per_page=100`)) || []
   // Canvas leaves `items` out of a module with more than it will inline; those are fetched on their own.
   for (const m of mods) if (!Array.isArray(m.items)) m.items = (await getAll(`/courses/${cid}/modules/${m.id}/items?per_page=100`)) || []
-  // Files already in the notebook (imported earlier) count as seen: a Desktop file by its name, a Quercus file by its name
-  // and its size. By name alone a professor's second "Slides.pdf" — next week's, another folder, another id — read as the
-  // first one and was never fetched. `[\\/]`: on a PC the path says `.assets\`, and the Set stayed empty there.
-  const have = new Map()   // file name, lower case → the sizes it has here
-  const walk = async d => { for (const e of await fs.readdir(d, { withFileTypes: true }).catch(() => [])) { const q = path.join(d, e.name); if (e.isDirectory()) await walk(q); else if (/\.assets[\\/]/.test(q)) { const n = e.name.toLowerCase(); have.set(n, (have.get(n) || new Set()).add((await fs.stat(q).catch(() => null))?.size ?? null)) } } }
+  const have = await knownFiles(course, nb)
   const haveSame = (name, size) => [String(name || ''), safeName(name || '')].some(n => { const s = have.get(n.toLowerCase()); return !!s && (size == null || s.has(size)) })
-  await walk(nb)
-  // what already waits in the inbox, or was set aside there, is not fetched again as a second page (SPEC §20.37)
-  if (BRAIN) { await walk(path.join(HUB, 'Inbox', course)); await walk(path.join(HUB, 'Inbox', 'Ignored', course)) }
   // Files hide in more places than modules (see the quercus skill): module items, a module's link to a Quercus file, page
   // bodies, announcement bodies and attachments, the syllabus body, hand-in and quiz descriptions, forum bodies and
   // attachments, a video uploaded into a page, the Files tab. Collect every file id, then fetch each once.
@@ -402,7 +509,7 @@ for (const [course, info] of Object.entries(COURSES)) {
   // Quercus pages → notebook pages. Sources: module Page items, the front page, and every page those link to (ECO206
   // keeps one topic page per week on its front page, in no module), below. A page stays
   // locked until its week arrives, so every run asks again; a page that changed is rewritten unless
-  // the student has written containers on it, in which case it is left alone and logged.
+  // the student has put anything on it (keptWhy, SPEC §20.129), in which case it is left alone and waits in the inbox.
   const pageUrls = new Map()
   // A page no module lists is reached by a link — from the front page, from another page ("the essay guidelines are here"),
   // the syllabus, an announcement, a module's External URL — or by the Pages index where a course leaves it on. The loop
@@ -444,29 +551,42 @@ for (const [course, info] of Object.entries(COURSES)) {
     const pg = meta.front ? front : meta.item ? meta.item : await get(`/courses/${cid}/pages/${url}`)
     if (!pg || !pg.body) { if (pg?.locked_for_user) log(`  page locked: ${pg.title || url}`); continue }
     noteIds(pg.body, meta.module, pg.title); notePages(pg.body, meta.module); noteVideos(pg.body, meta.module, pg.title)
-    const key = `${cid}:${url}`, seen = state.pages[key]
-    if (seen && seen.updated === pg.updated_at) continue
-    if (BRAIN && !meta.front) {
-      // Claude as the brain (SPEC §20.37): a new page waits in the inbox; a page that changed is rewritten where it lives now —
-      // the inbox while it waits, else wherever Claude put it (scripts/lib/move.mjs keeps `section` and `title` in step) — and
-      // waits to be read again. A page moved without a record is not recreated where a rule once put it: it waits again.
-      let rel = seen?.inbox || (seen?.courseKey && seen.section != null ? `${seen.courseKey}/${seen.section}/${seen.title}.md` : null)
-      if (!rel && seen) { const p = pageWeek(pg.title, meta.module, ownWeeks(weeks(info.term), info.skipsWeeks)); rel = `${course}/${p ? (p.lecture ? `${p.week.dir}/Lectures` : p.week.dir) : 'General'}/${safeName(p ? p.title : pg.title || url)}.md` }
+    const key = `${cid}:${url}`, seen = state.pages[key], qUrl = pg.html_url || `${info.url}/pages/${url}`
+    // the page's text below its frontmatter, as the sync writes this version of it
+    const body = `# ${pg.title}\n\n_${quercusLine(meta, pg)} · [open on Quercus](${qUrl})_\n\n${htmlToMd(pg.body)}\n`
+    // Where the rules put it. "1: Constrained Optimization" / "Week 3 …" → that week's folder, beside Notes and Lectures; a
+    // lecture page inside a week's module (CLA204's "Lecture 2: Mythology, Hesiod 1") → that week's Lectures; else General
+    // (filing.mjs pageWeek). The number is the course's own (ownWeeks): ECO206's "13: …" is slate's Week 14.
+    const place = meta.front ? null : pageWeek(pg.title, meta.module, ownWeeks(weeks(info.term), info.skipsWeeks))
+    const section = meta.front ? 'General' : place ? (place.lecture ? `${place.week.dir}/Lectures` : place.week.dir) : 'General'
+    const ruled = meta.front ? 'Home' : safeName(place ? place.title : pg.title || url)
+    // Where Claude put it, when it is the brain's: the inbox while it waits, else its record (scripts/lib/move.mjs keeps it in step)
+    const brains = BRAIN && !meta.front, put = brains ? seen?.inbox || (seen?.courseKey && seen.section != null ? `${seen.courseKey}/${seen.section}/${seen.title}.md` : null) : null
+    if (seen && seen.updated === pg.updated_at) {
+      // Nothing new, and the moment to learn whose words the page has: the same as the sync would write for this version, and
+      // they are the sync's, whatever the record says or lacks (SPEC §20.129).
+      const old = await fs.readFile(path.join(ROOT, put || `${course}/${section}/${ruled}.md`), 'utf8').catch(() => '')
+      if (old && wordsOf(old) === wordsOf(body)) seen.bodyHash = bodyHashOf(old)
+      continue
+    }
+    if (brains) {
+      // Claude as the brain (SPEC §20.37): a new page waits in the inbox; a page that changed is rewritten where it lives now
+      // and waits to be read again. A page moved without a record is not recreated where a rule once put it: it waits again.
+      let rel = put || (seen ? `${course}/${section}/${ruled}.md` : null)
       if (rel && !(await exists(path.join(ROOT, rel)))) rel = null
       const isNew = !rel
       if (isNew) rel = `Hub/Inbox/${course}/${await freeTitle(path.join(HUB, 'Inbox', course), safeName(pg.title || url), '')}.md`
-      const file = path.join(ROOT, rel), pageTitle = path.posix.basename(rel, '.md'), qUrl = pg.html_url || `${info.url}/pages/${url}`
+      const file = path.join(ROOT, rel), pageTitle = path.posix.basename(rel, '.md')
       const old = await fs.readFile(file, 'utf8').catch(() => '')
       const itemId = isNew ? `p-${key}` : `u-${key}@${pg.updated_at}`
-      // the student wrote here when the page has a second container, or when its body is no longer the one the sync wrote (the
-      // first container carries no anchor, so typing into it left no `slate:block` to find — review 2026-09-18). Not a page
-      // written anew: its "old" text is nothing, which read as notes of his and left the page unwritten (review 2026-09-29).
-      // The record keeps its `title`: after a placement it is the page's name, and the Quercus title put there sent the
+      // Not a page written anew: its "old" text is nothing, which read as notes of his and left the page unwritten (review
+      // 2026-09-29). The record keeps its `title`: after a placement it is the page's name, and the Quercus title put there sent the
       // next update to a page that is not there.
-      if (!isNew && (old.includes('<!-- slate:block ') || (seen?.bodyHash && bodyHashOf(old) !== seen.bodyHash))) {
+      const why = isNew ? null : await keptWhy(file, old, seen?.bodyHash, body)
+      if (why) {
         log(`  page changed on Quercus but has your notes, left alone: ${rel}`)
         state.pages[key] = { ...(seen || {}), updated: pg.updated_at, at: today }
-        wait(itemId, { kind: 'page-update', courseKey: course, title: pg.title, page: rel, module: meta.module, note: 'changed on Quercus; not rewritten because it has your notes', quercus: qUrl })
+        wait(itemId, { kind: 'page-update', courseKey: course, title: pg.title, page: rel, module: meta.module, note: why, quercus: qUrl })
         continue
       }
       log(`  page: ${pg.title} → ${isNew ? 'the inbox' : rel}${seen ? ' (updated)' : ''}`)
@@ -475,28 +595,30 @@ for (const [course, info] of Object.entries(COURSES)) {
       wait(itemId, { kind: isNew ? 'page' : 'page-update', courseKey: course, title: pg.title, page: rel, module: meta.module, posted: localIso(pg.updated_at), quercus: qUrl }, isNew)
       if (DRY) continue
       const created = /created:\s*"?([^"\n]+)"?/.exec(old)?.[1] || stamp(), kind = /^kind:\s*"?([^"\n]+)"?/m.exec(old)?.[1] || meta.kind || 'notes'
-      const text = `---\ncreated: "${created}"\nkind: "${kind}"\ntags: ${keepTags(old)}${keepFor(old)}\n---\n# ${pg.title}\n\n_${quercusLine(meta, pg)} · [open on Quercus](${qUrl})_\n\n${htmlToMd(pg.body)}\n`
+      const text = `---\ncreated: "${created}"\nkind: "${kind}"\ntags: ${keepTags(old)}${keepFor(old)}\n---\n${body}`
       state.pages[key].bodyHash = bodyHashOf(text)
       await write(file, text)
       const order = await readJson(path.join(path.dirname(file), '_slate.json'), { order: [] })
       if (!(order.order || []).includes(pageTitle)) { order.order = [...(order.order || []), pageTitle]; await writeJson(path.join(path.dirname(file), '_slate.json'), order) }
       continue
     }
-    // "1: Constrained Optimization" / "Week 3 …" → that week's folder, beside Notes and Lectures; a lecture page inside a
-    // week's module (CLA204's "Lecture 2: Mythology, Hesiod 1") → that week's Lectures; else General (filing.mjs pageWeek).
-    // The number is the course's own (ownWeeks): ECO206's "13: …" is slate's Week 14.
-    const place = meta.front ? null : pageWeek(pg.title, meta.module, ownWeeks(weeks(info.term), info.skipsWeeks))
-    const section = meta.front ? 'General' : place ? (place.lecture ? `${place.week.dir}/Lectures` : place.week.dir) : 'General'
-    const title = meta.front ? 'Home' : safeName(place ? place.title : pg.title || url)
+    // the page as the folder spells it when it is there in another case: the Mac's disk matched it by luck (SPEC §20.89)
+    const title = (await onDiskName(path.join(nb, section), `${ruled}.md`)).slice(0, -3)
     const md = path.join(nb, section, `${title}.md`)
     const old = await fs.readFile(md, 'utf8').catch(() => '')
-    if (old.includes('<!-- slate:block ') || (seen?.bodyHash && bodyHashOf(old) !== seen.bodyHash)) { log(`  page changed on Quercus but has your notes, left alone: ${title}`); state.pages[key] = { ...(seen || {}), title: pg.title, updated: pg.updated_at, section, at: today }; continue }
+    const why = await keptWhy(md, old, seen?.bodyHash, body)
+    if (why) {
+      log(`  page changed on Quercus but has your notes, left alone: ${title}`)
+      state.pages[key] = { ...(seen || {}), title: pg.title, updated: pg.updated_at, section, at: today }
+      if (BRAIN) wait(`u-${key}@${pg.updated_at}`, { kind: 'page-update', courseKey: course, title: pg.title, page: `${course}/${section}/${title}.md`, module: meta.module, note: why, quercus: qUrl })
+      continue
+    }
     log(`  page: ${pg.title} → ${section}/${title}${seen ? ' (updated)' : ''}`)
     state.pages[key] = { title: pg.title, updated: pg.updated_at, section, at: today }
     hub.pages.push({ course: info.code, courseKey: course, title, page: `${course}/${section}/${title}.md`, where: section.split('/').pop(), updated: !!seen, module: meta.module })
     if (DRY) continue
     const created = /created:\s*"?([^"\n]+)"?/.exec(old)?.[1] || stamp()
-    const text = `---\ncreated: "${created}"\nkind: "${meta.kind || (meta.front || section === 'General' ? 'admin' : place?.lecture ? 'lecture' : 'reading')}"\ntags: ${keepTags(old)}${keepFor(old)}\n---\n# ${pg.title}\n\n_${quercusLine(meta, pg)} · [open on Quercus](${pg.html_url || `${info.url}/pages/${url}`})_\n\n${htmlToMd(pg.body)}\n`
+    const text = `---\ncreated: "${created}"\nkind: "${meta.kind || (meta.front || section === 'General' ? 'admin' : place?.lecture ? 'lecture' : 'reading')}"\ntags: ${keepTags(old)}${keepFor(old)}\n---\n${body}`
     state.pages[key].bodyHash = bodyHashOf(text)
     await write(md, text)
     const meta2 = await readJson(path.join(nb, section, '_slate.json'), { order: [] })
@@ -507,8 +629,16 @@ for (const [course, info] of Object.entries(COURSES)) {
   for (const m of Array.isArray(mods) ? mods : []) for (const it of m.items || []) if ((it.type === 'ExternalUrl' || it.type === 'ExternalTool') && (it.external_url || it.html_url)) links.push({ module: m.name, title: it.title, url: it.external_url || it.html_url })
   if (links.length && !DRY) {
     const md = path.join(nb, 'General', 'Links.md'), old = await fs.readFile(md, 'utf8').catch(() => '')
-    if (!old.includes('<!-- slate:block ')) {
-      await write(md, `---\ncreated: "${/created:\s*"?([^"\n]+)"?/.exec(old)?.[1] || stamp()}"\nkind: "admin"\ntags: ["quercus", "links"]\n---\n# Links\n\n_Every external link in the course modules, rewritten each sync._\n\n${links.map(l => `- [${l.title}](${l.url}) · ${l.module}`).join('\n')}\n`)
+    const body = `# Links\n\n_Every external link in the course modules, rewritten each sync._\n\n${links.map(l => `- [${l.title}](${l.url}) · ${l.module}`).join('\n')}\n`
+    // His when it holds anything of his, or words that are not the sync's: by its hash, and with no hash yet by the shape of its lines
+    const was = state.links[course], listed = hashOf(body)
+    if (await hasMarks(md) || (was?.bodyHash ? !!old && bodyHashOf(old) !== was.bodyHash : !bodyOf(old).split('\n').every(l => LINKS_LINE.test(l)))) {
+      log('  Links has your notes, left alone')
+      if (BRAIN && was?.listed !== listed && bodyHashOf(old) !== listed) wait(`l-${cid}@${listed}`, { kind: 'page-update', courseKey: course, title: 'Links', page: `${course}/General/Links.md`, module: 'modules', note: HIS_NOTE, quercus: `${info.url}/modules` })
+      state.links[course] = { ...was, listed }
+    } else {
+      await write(md, `---\ncreated: "${/created:\s*"?([^"\n]+)"?/.exec(old)?.[1] || stamp()}"\nkind: "admin"\ntags: ["quercus", "links"]\n---\n${body}`)
+      state.links[course] = { bodyHash: listed, listed }
       const meta3 = await readJson(path.join(nb, 'General', '_slate.json'), { order: [] })
       if (!meta3.order.includes('Links')) { meta3.order.push('Links'); await writeJson(path.join(nb, 'General', '_slate.json'), meta3) }
     }
@@ -518,7 +648,7 @@ for (const [course, info] of Object.entries(COURSES)) {
   // was never looked for again — the hand-ins' descriptions, the forums' bodies and attachments, and the quizzes'
   // descriptions (a practice quiz is in no list but its own). The Files tab, hidden in most courses, cannot stand in.
   const attach = (list, module, from) => { for (const at of list || []) if (at?.id && !found.has(Number(at.id))) found.set(Number(at.id), { module, heading: '', from, att: at }) }
-  for (const a of anns) { const t = annTitle(a.posted_at, a.title); noteIds(a.message, 'announcement', t, true); attach(a.attachments, 'announcement', t) }
+  for (const a of anns) { const t = state.announcements[a.id]?.page || annTitle(a.posted_at, a.title); noteIds(a.message, 'announcement', t, true); attach(a.attachments, 'announcement', t) }
   for (const a of asgRaw || []) { noteIds(a.description, 'assignment', a.name, true); noteVideos(a.description, 'assignment', a.name) }
   for (const d of discs) { noteIds(d.message, 'discussion', d.title, true); attach(d.attachments, 'discussion', d.title); noteVideos(d.message, 'discussion', d.title) }
   for (const q of quizzes) { noteIds(q.description, 'quiz', q.title, true); noteVideos(q.description, 'quiz', q.title) }
@@ -560,61 +690,7 @@ for (const [course, info] of Object.entries(COURSES)) {
       : /reading|chapter|article/i.test(m.name + ' ' + f.display_name) ? 'reading' : admin ? 'syllabus' : 'lecture'
     await addFile(course, nb, section, title, f.id, f.display_name, f.url, f.size, { newPage: true, kind, module: m.name, updated: f.updated_at || f.created_at })
   }
-  // The Desktop course folder (~/Desktop/<course>): recordings and files the student drops there by hand.
-  // Copied, never moved; filed by scripts/lib/filing.mjs, the same classifier the Quercus files use.
-  const desk = path.join(os.homedir(), 'Desktop', course)
-  const deskFiles = []
-  // `Study sheets/` in a Desktop course folder is slate's own output (SPEC 18.4). Walking into it
-  // would copy every sheet back in as a Lectures page on the next run. A `<Set> — work/` folder is a skill's scratch.
-  const walkDesk = async d => { for (const e of await fs.readdir(d, { withFileTypes: true }).catch(() => [])) { if (e.name.startsWith('.') || e.name === SHEETS_DIR || (e.isDirectory() && isScratchDir(e.name))) continue; const q = path.join(d, e.name); if (e.isDirectory()) await walkDesk(q); else if (!/\.md$/i.test(e.name)) deskFiles.push(q) } }
-  await walkDesk(desk)
-  for (const q of deskFiles) {
-    const name = path.basename(q)
-    if (have.has(name.toLowerCase()) || have.has(safeName(name).toLowerCase()) || state.files['desk:' + q]) continue
-    const st = await fs.stat(q)
-    const rel = path.relative(desk, q), dm = /(\d{2}):(\d{2}):(\d{4})/.exec(rel)
-    if (BRAIN) {
-      // Claude as the brain (SPEC §20.37): the copy waits in the inbox; Claude decides the week and the folder. A Desktop copy
-      // of a document the Quercus fetch brought this very run is the same document, not a second page.
-      if (Object.values(state.files).some(v => v?.courseKey === course && v.inbox && String(v.name || '').toLowerCase() === name.toLowerCase())) continue
-      const media = /\.(mp4|mov|webm|m4a|mp3|wav|aac|ogg|flac|aiff|caf)$/i.test(name), dir = path.join(HUB, 'Inbox', course)
-      const title = await freeTitle(dir, safeName(name.replace(/\.[^.]+$/, '')), name), pageRel = `Hub/Inbox/${course}/${title}.md`
-      log(`  desktop: ${rel} → the inbox`)
-      state.files['desk:' + q] = { name, courseKey: course, inbox: pageRel, from: rel, at: today }
-      hub.files.push({ course: info.code, courseKey: course, name, page: pageRel, where: 'Inbox', module: 'Desktop folder' })
-      wait('d-' + newId(), { kind: 'desktop', courseKey: course, title, page: pageRel, name, from: rel, posted: localIso(st.mtime) })
-      if (DRY) continue
-      const assets = path.join(dir, `${title}.assets`)
-      await fs.mkdir(assets, { recursive: true }); await fs.copyFile(q, path.join(assets, safeName(name)))
-      const md = path.join(dir, `${title}.md`)
-      if (!(await exists(md))) await write(md, `---\ncreated: "${localStamp(st.mtime)}"\nkind: "notes"\ntags: ["desktop"]\n---\n# ${title}\n\n_From the Desktop folder · ${rel}_\n`)
-      const sidecarPath = path.join(dir, `${title}.blocks.json`), sidecar = await readJson(sidecarPath, { version: 1, elements: [] })
-      sidecar.elements.push({ id: newId(), type: media ? 'media' : /\.(png|jpe?g|gif|webp|svg)$/i.test(name) ? 'image' : 'file', src: `${title}.assets/${safeName(name)}`, size: st.size })
-      await writeJson(sidecarPath, sidecar)
-      const meta = await readJson(path.join(dir, '_slate.json'), { order: [] })
-      if (!meta.order.includes(title)) { meta.order.push(title); await writeJson(path.join(dir, '_slate.json'), meta) }
-      continue
-    }
-    const when = dm ? `${dm[3]}-${dm[1]}-${dm[2]}` : st.mtime
-    const w = weekFor(info.term, when)
-    const bucket = bucketFor(name)
-    const media = /\.(mp4|mov|webm|m4a|mp3|wav|aac|ogg|flac|aiff|caf)$/i.test(name)   // a recording: a notes page with a player; anything else a lecture page
-    const section = bucket === 'admin' ? 'General' : w ? `${w.dir}/${FOLDER[bucket] || 'Lectures'}` : 'General'
-    const title = safeName(name.replace(/\.[^.]+$/, ''))
-    log(`  desktop: ${rel} → ${section}/${title}`)
-    state.files['desk:' + q] = { name, section, title, at: today }
-    hub.files.push({ course: info.code, courseKey: course, name, page: `${course}/${section}/${title}.md`, where: section.split('/').slice(-2).join(' · '), module: 'Desktop folder' })
-    if (DRY) continue
-    const dir = path.join(nb, section), assets = path.join(dir, `${title}.assets`)
-    await fs.mkdir(assets, { recursive: true }); await fs.copyFile(q, path.join(assets, safeName(name)))
-    const md = path.join(dir, `${title}.md`)
-    if (!(await exists(md))) await write(md, `---\ncreated: "${localStamp(st.mtime)}"\nkind: "${media ? 'notes' : 'lecture'}"\ntags: ["desktop"]\n---\n# ${title}\n\n_From the Desktop folder · ${rel}_\n`)
-    const sidecarPath = path.join(dir, `${title}.blocks.json`), sidecar = await readJson(sidecarPath, { version: 1, elements: [] })
-    sidecar.elements.push({ id: newId(), type: media ? 'media' : /\.(png|jpe?g|gif|webp|svg)$/i.test(name) ? 'image' : 'file', src: `${title}.assets/${safeName(name)}`, size: st.size })
-    await writeJson(sidecarPath, sidecar)
-    const meta = await readJson(path.join(dir, '_slate.json'), { order: [] })
-    if (!meta.order.includes(title)) { meta.order.push(title); await writeJson(path.join(dir, '_slate.json'), meta) }
-  }
+  await desktopIntake(course, info, nb, have)
   // Assignments → deadlines, tests, grades (asgRaw: read above, for the files their descriptions link).
   const asg = Array.isArray(asgRaw) ? asgRaw : []
   // The call failed: the course's deadlines and tests from the last run stand rather than vanishing for the day.
@@ -624,7 +700,10 @@ for (const [course, info] of Object.entries(COURSES)) {
   for (const a of Array.isArray(asg) ? asg : []) {
     const sub = a.submission || {}
     if (sub.score != null && a.points_possible) graded.push({ name: a.name, score: sub.score, points: a.points_possible })
-    const item = { course: info.code, courseKey: course, title: a.name, due: a.due_at, points: a.points_possible, url: a.html_url, source: 'quercus', submitted: !!sub.submitted_at || sub.workflow_state === 'graded', score: sub.score ?? null, gradedAt: sub.graded_at || null }
+    // `offline`: nothing is handed in on Quercus — a test or a sheet handed in on paper in the room (submission type on_paper
+    // or none). Quercus never sees it in, so past its day it is over, not missed (SPEC §20.74).
+    const types = Array.isArray(a.submission_types) ? a.submission_types : [], offline = types.length > 0 && types.every(t => t === 'on_paper' || t === 'none')
+    const item = { course: info.code, courseKey: course, title: a.name, due: a.due_at, points: a.points_possible, url: a.html_url, source: 'quercus', submitted: !!sub.submitted_at || sub.workflow_state === 'graded', score: sub.score ?? null, gradedAt: sub.graded_at || null, ...(offline ? { offline: true } : {}) }
     // Days left in calendar days, counted from `today` in Toronto: elapsed hours made a hand-in due at 23:59 tonight read
     // "tomorrow" at 07:00 (review 2026-09-29). A test is a word of its own (TEST_RE).
     if (a.due_at && localIso(a.due_at) >= SINCE && !item.submitted) hub.deadlines.push({ ...item, daysLeft: Math.round((Date.parse(localIso(a.due_at)) - Date.parse(today)) / 86400000) })
@@ -670,7 +749,7 @@ const MARKS = await readMarks(ROOT)
 for (const c of hub.courses) {
   const info = COURSES[c.key]; if (!info?.grading) continue
   const scores = scoresFromAssignments(info.grading, c._graded || [])
-  if (!scores.webassign && info.grading.components.some(x => x.key === 'webassign')) { const wa = await webassignScores(c.key, ROOT); if (wa?.avg != null) scores.webassign = { avg: wa.avg } }
+  if (!scores.webassign && info.grading.components.some(x => x.key === 'webassign')) { const wa = await webassignScores(c.key, ROOT); if (wa?.avg != null) scores.webassign = { avg: wa.share, rows: true } }   // earned so far, not the average (SPEC §20.126)
   c.grading = { components: info.grading.components.map(({ match, ...rest }) => rest), schemes: info.grading.schemes }
   Object.assign(c, applyMarks({ ...c, quercusScores: scores }, MARKS.courses[c.key]))
   delete c._graded
@@ -683,7 +762,8 @@ for (const c of Array.isArray(mine) ? mine : []) {
   entry.grade = en.computed_current_score != null ? { score: en.computed_current_score, letter: en.computed_current_grade || null } : null
   hub.grades.current.push({ course: entry.code, courseKey: entry.key, score: entry.grade?.score ?? null, letter: entry.grade?.letter ?? null })
 }
-hub.schedule = Object.entries(COURSES).flatMap(([key, c]) => (c.meetings || []).map(m => ({ courseKey: key, course: c.code, color: c.color, ...m })))
+// the timetable as it stands today: a row that changes room with the term shows this term's (SPEC §20.113)
+hub.schedule = Object.entries(COURSES).flatMap(([key, c]) => (c.meetings || []).map(({ whereIn, ...m }) => ({ courseKey: key, course: c.code, color: c.color, ...m, where: whereOn({ ...m, whereIn }, today) })))
 hub.deadlines.sort((a, b) => new Date(a.due) - new Date(b.due))
 hub.tests.sort((a, b) => a.date.localeCompare(b.date))
 for (const c of hub.courses) c.nextDeadline = hub.deadlines.find(d => d.courseKey === c.key) || null
@@ -697,7 +777,19 @@ hub.grades.recent.sort((a, b) => new Date(b.gradedAt) - new Date(a.gradedAt))
 function keepFor(old) { const m = /^for:\s*"?([^"\n]+)"?\s*$/m.exec(old); return m ? `\nfor: "${m[1].trim()}"` : '' }
 function keepTags(old) { const m = /^tags:\s*\[([^\]]*)\]/m.exec(old); const extra = m ? m[1].split(',').map(s => s.trim().replace(/^"|"$/g, '')).filter(t => t && t !== 'quercus' && t !== 'page') : []; return JSON.stringify(['quercus', 'page', ...extra]) }
 // The body as the sync wrote it, so the next run can tell its own words from the student's: everything after the frontmatter.
-function bodyHashOf(text) { return hashOf(String(text).replace(/^---\n[\s\S]*?\n---\n/, '')) }
+function bodyOf(text) { return String(text).replace(/^---\n[\s\S]*?\n---\n/, '') }
+function bodyHashOf(text) { return hashOf(bodyOf(text)) }
+// A page's words without the line the sync puts under the title, which names a module and a date that can change alone.
+function wordsOf(text) { return bodyOf(text).replace(/^_(?:Quercus |From Quercus|From the Desktop folder|From MyMedia).*_[ \t]*$/m, '').trim() }
+// Why a page that is there must not be rewritten (SPEC §20.129), or null: anything of his beside it (scripts/lib/his.mjs); a
+// second container, or a body that is no longer the one the sync wrote (the first container carries no anchor, so typing into
+// it leaves no `slate:block` to find — review 2026-09-18); and with no `hash` to tell by, words that are not `body`'s.
+async function keptWhy(file, old, hash, body) {
+  if (await hasMarks(file) || old.includes('<!-- slate:block ') || (hash && old && bodyHashOf(old) !== hash)) return HIS_NOTE
+  if (hash || !old) return null
+  const words = wordsOf(old)
+  return words === wordsOf(body) || !words.replace(/^# .*$/m, '').trim() ? null : UNSURE_NOTE
+}
 function quercusLine(meta, pg) { return `Quercus ${meta.label || 'page'} · ${meta.module}${/^\d{4}-\d{2}-\d{2}/.test(String(pg.updated_at || '')) ? ` · updated ${localIso(pg.updated_at)}` : ''}` }
 // A module's discussion forum, quiz, hand-in or video, read into the shape of a Quercus page (SPEC §20.53): a first line of
 // facts — due, opens, points, time limit — then the description as posted. → { url, title, body, updated_at, html_url } | null
@@ -720,12 +812,20 @@ async function moduleItemPage(cid, what, it, ctx = {}) {
   const body = facts([due && `Due ${when(due)}`, !due && d.unlock_at && `Opens ${when(d.unlock_at)}`, !due && d.lock_at && `Locks ${when(d.lock_at)}`, points != null && `${points} points`, d.time_limit && `${d.time_limit} min`, d.question_count && `${d.question_count} question${d.question_count === 1 ? '' : 's'}`]) + desc
   return { url: `item-${what}-${id}`, title: d.title || d.name || it.title, body, updated_at: d.updated_at || hash(`${due}|${points}|${desc}`), html_url: d.html_url || it.html_url }
 }
+// The page, its sidecar and its .assets folder as `dir` already spells them (SPEC §20.89). A title from Quercus or MyMedia can
+// differ in case from the page there ("…drawing the self" for "…Drawing the Self.md", 2026-09-18), and so can a sidecar or a
+// folder an older run wrote in the title's case. The Mac's disk matched them by luck; the server's would write twins.
+async function spelled(dir, title) {
+  const page = (await onDiskName(dir, `${title}.md`)).slice(0, -3)
+  return { title: page, sidecar: await onDiskName(dir, `${page}.blocks.json`), assets: await onDiskName(dir, `${page}.assets`) }
+}
 async function freeTitle(dir, title, name) {
   for (let i = 1; ; i++) {
     const t = i === 1 ? title : `${title} (${i})`
-    const els = (await readJson(path.join(dir, `${t}.blocks.json`), null))?.elements || null
-    if (!els && !(await exists(path.join(dir, `${t}.md`)))) return t
-    if (name && els?.some(e => String(e.src || '').endsWith('/' + safeName(name)))) return t   // the same file again
+    const sp = await spelled(dir, t)   // a page there in another case is there, as it always was on the Mac's disk
+    const els = (await readJson(path.join(dir, sp.sidecar), null))?.elements || null
+    if (!els && !(await exists(path.join(dir, `${sp.title}.md`)))) return t
+    if (name && els?.some(e => String(e.src || '').endsWith('/' + safeName(name)))) return sp.title   // the same file again
   }
 }
 
@@ -738,9 +838,11 @@ async function addFile(course, nb, section, title, fileId, name, url, size, opts
   // week or its folder.
   const inbox = !!opts.inbox
   if (inbox) { title = await freeTitle(path.join(HUB, 'Inbox', course), title, name); opts = { ...opts, newPage: true } }
-  const dir = inbox ? path.join(HUB, 'Inbox', course) : path.join(nb, section), assets = path.join(dir, `${title}.assets`)
+  const dir = inbox ? path.join(HUB, 'Inbox', course) : path.join(nb, section)
+  const sp = await spelled(dir, title); title = sp.title
+  const assets = path.join(dir, sp.assets)
   const rel = inbox ? `Hub/Inbox/${course}/${title}.md` : `${course}/${section}/${title}.md`
-  const dst = path.join(assets, safeName(name))
+  const file = await onDiskName(assets, safeName(name)), dst = path.join(assets, file)
   log(`  file: ${name} → ${inbox ? 'the inbox' : `${section}/${title}${opts.newPage ? '.md (new page)' : ''}`}`)
   const row = { course: COURSES[course].code, courseKey: course, name, page: rel, where: inbox ? 'Inbox' : section.split('/').slice(-2).join(' · '), module: opts.module || null }
   if (DRY) { hub.files.push(row); return }
@@ -752,10 +854,10 @@ async function addFile(course, nb, section, title, fileId, name, url, size, opts
   await fs.mkdir(assets, { recursive: true }); await fs.writeFile(dst, bytes)
   const md = path.join(dir, `${title}.md`)
   if (!(await exists(md))) await write(md, `---\ncreated: "${stamp()}"\nkind: "${opts.kind || 'notes'}"\ntags: ["quercus"]\n---\n${opts.newPage ? `# ${title}\n\n_From Quercus${opts.module ? ` · ${opts.module}` : ''} · ${today}_\n` : ''}`)
-  const sidecarPath = path.join(dir, `${title}.blocks.json`), sidecar = await readJson(sidecarPath, { version: 1, elements: [] })
+  const sidecarPath = path.join(dir, sp.sidecar), sidecar = await readJson(sidecarPath, { version: 1, elements: [] })
   const ext = name.toLowerCase().split('.').pop()
   const type = ['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg'].includes(ext) ? 'image' : ['mp4', 'mov', 'webm', 'm4a', 'mp3', 'wav'].includes(ext) ? 'media' : 'file'
-  sidecar.elements.push({ id: newId(), type, src: `${title}.assets/${safeName(name)}`, size, ...(opts.card ? { display: 'card' } : {}) })
+  sidecar.elements.push({ id: newId(), type, src: `${sp.assets}/${file}`, size, ...(opts.card ? { display: 'card' } : {}) })
   await writeJson(sidecarPath, sidecar)
   const meta = await readJson(path.join(dir, '_slate.json'), { order: [] })
   if (!meta.order.includes(title)) { meta.order.push(title); await writeJson(path.join(dir, '_slate.json'), meta) }
@@ -765,9 +867,9 @@ async function addFile(course, nb, section, title, fileId, name, url, size, opts
 // it rather than linking out (SPEC §20.56). Skipped when the file is already there, so a re-run costs one HEAD-less
 // check and no bytes. The download itself needs no UTORid — see scripts/lib/mymedia.mjs.
 async function addVideo(course, nb, rawTitle, url, opts = {}) {
-  let title = safeName(rawTitle.replace(/^[A-Z]+\s*•\s*/, '').replace(/:/g, '-'))
   const dir = path.join(nb, 'Videos')
-  let name = `${title}.mp4`, dst = path.join(dir, `${title}.assets`, name)
+  let sp = await spelled(dir, safeName(rawTitle.replace(/^[A-Z]+\s*•\s*/, '').replace(/:/g, '-'))), title = sp.title   // as the folder spells it (SPEC §20.89)
+  let name = await onDiskName(path.join(dir, sp.assets), `${title}.mp4`), dst = path.join(dir, sp.assets, name)
   // Keyed by the MyMedia id, not by this path: once a video is here it may be filed anywhere in the course — the
   // week's Videos shelf, General — and a path check would fetch a second copy on the next run.
   const vid = mymediaId(url)
@@ -779,19 +881,21 @@ async function addVideo(course, nb, rawTitle, url, opts = {}) {
     if (!Object.entries(state.videos).some(([id, v]) => id !== vid && v?.title === title)) { state.videos[vid] = { title, where: 'Videos', at: today }; return }
     const base = title
     for (let i = 2; (await exists(dst)) || (await exists(path.join(dir, `${title}.md`))); i++) { title = `${base} (${i})`; name = `${title}.mp4`; dst = path.join(dir, `${title}.assets`, name) }
+    sp = await spelled(dir, title); title = sp.title; dst = path.join(dir, sp.assets, name)
   }
   if (DRY) { log(`  video: ${rawTitle} → Videos/${title} (would fetch)`); return }
-  let got
-  try { got = await fetchMyMedia(url, dst) }
+  if (videoSpent >= VIDEO_MS) { if (vid) videosLater.add(vid); return }
+  let got; const began = Date.now()
+  try { got = await fetchMyMedia(url, dst).finally(() => { videoSpent += Date.now() - began }) }
   catch (e) { errors.push(`video download failed, tried again next run: ${rawTitle} — ${e.message}`); return }
   log(`  video: ${rawTitle} → Videos/${title} (${humanDuration(got.seconds)}, ${(got.bytes / 1e6).toFixed(1)} MB)`)
   if (vid) state.videos[vid] = { title, where: 'Videos', at: today }
   const md = path.join(dir, `${title}.md`)
   const on = opts.from && opts.from !== opts.module ? ` · on “${opts.from}”` : ''   // the page that embeds it, which says the week
   if (!(await exists(md))) await write(md, `---\ncreated: "${stamp()}"\nkind: "lecture"\ntags: ["quercus", "video"]\n---\n# ${title}\n\n_From MyMedia${opts.module ? ` · ${opts.module}` : ''}${on} · ${today}_\n`)
-  const sidecarPath = path.join(dir, `${title}.blocks.json`), sidecar = await readJson(sidecarPath, { version: 1, elements: [] })
-  if (!sidecar.elements.some(e => e.type === 'media' && e.src === `${title}.assets/${path.basename(got.path)}`))
-    sidecar.elements.push({ id: newId(), type: 'media', src: `${title}.assets/${path.basename(got.path)}`, size: got.bytes })
+  const sidecarPath = path.join(dir, sp.sidecar), sidecar = await readJson(sidecarPath, { version: 1, elements: [] })
+  if (!sidecar.elements.some(e => e.type === 'media' && e.src === `${sp.assets}/${path.basename(got.path)}`))
+    sidecar.elements.push({ id: newId(), type: 'media', src: `${sp.assets}/${path.basename(got.path)}`, size: got.bytes })
   await writeJson(sidecarPath, sidecar)
   const meta = await readJson(path.join(dir, '_slate.json'), { order: [] })
   if (!meta.order.includes(title)) { meta.order.push(title); await writeJson(path.join(dir, '_slate.json'), meta) }
@@ -799,7 +903,7 @@ async function addVideo(course, nb, rawTitle, url, opts = {}) {
 }
 
 // ---- Hub pages ---------------------------------------------------------------------------------
-const dl = d => `${d.confirmed === false ? short(new Date(d.due)) : fmtDate(d.due)} (${d.daysLeft === 0 ? 'today' : d.daysLeft === 1 ? 'tomorrow' : `in ${d.daysLeft} days`})`
+const dl = d => `${d.confirmed === false ? short(new Date(localIso(d.due) + 'T12:00:00')) : fmtDate(d.due)} (${d.daysLeft === 0 ? 'today' : d.daysLeft === 1 ? 'tomorrow' : d.daysLeft < 0 ? `${-d.daysLeft} day${d.daysLeft === -1 ? '' : 's'} ago` : `in ${d.daysLeft} days`})`
 // his own target (SPEC §21.12), beside the A-: Infinity is out of reach, 0 is already his
 const targetLine = t => (!t ? '' : !Number.isFinite(t.need) ? ` · your ${t.pct}% is out of reach` : t.need <= 0 ? ` · your ${t.pct}% is locked in` : ` · need ${t.need.toFixed(0)} on the rest for your ${t.pct}%`)
 const courseLine = c => `| ${c.code} | ${c.name} | ${c.meets} | ${c.week || '—'} | ${c.grade ? `${c.grade.score}%${c.grade.letter ? ' ' + c.grade.letter : ''}` : 'no grade yet'} | ${c.nextDeadline ? `${c.nextDeadline.title}, ${dl(c.nextDeadline)}` : '—'} |`
@@ -826,7 +930,7 @@ ${hub.tests.length ? hub.tests.slice(0, 6).map(t => `- **${t.course}** ${t.title
 
 ## Standing
 
-${hub.courses.map(c => `- **${c.code}** — ${c.standing ? `${c.standing.grade.toFixed(1)}% (${c.standing.letter}) with ${c.standing.weightKnown}% of the course written · ${c.standing.scheme}` + (Number.isFinite(c.standing.need['A-']) ? ` · ${c.standing.need['A-'] <= 0 ? 'A- is locked in' : `need ${c.standing.need['A-'].toFixed(0)} on the rest for A-`}` : ' · A- no longer reachable') + targetLine(c.standing.target) + (Object.keys(c.fromMe || {}).length ? ' · counts marks you entered' : '') : 'nothing graded yet'}`).join('\n')}
+${hub.courses.map(c => `- **${c.code}** — ${c.standing ? `${c.standing.grade.toFixed(1)}% (${c.standing.letter})${c.standing.bonus ? `, ${Math.round(c.standing.bonus * 100) / 100} of it bonus,` : ''} with ${c.standing.weightKnown}% of the course written · ${c.standing.scheme}` + (Number.isFinite(c.standing.need['A-']) ? ` · ${c.standing.need['A-'] <= 0 ? 'A- is locked in' : `need ${c.standing.need['A-'].toFixed(0)} on the rest for A-`}` : ' · A- no longer reachable') + targetLine(c.standing.target) + (Object.keys(c.fromMe || {}).length ? ' · counts marks you entered' : '') : 'nothing graded yet'}`).join('\n')}
 
 ## New since the last sync
 
@@ -878,10 +982,20 @@ ${hub.grades.current.map(g => `| ${g.course} | ${g.score != null ? `${g.score}%$
 
 ${hub.grades.recent.length ? hub.grades.recent.map(g => `- ${localIso(g.gradedAt)} **${g.course}** ${g.item}: ${g.score}/${g.possible}${g.isNew ? ' · new' : ''}`).join('\n') : '- Nothing graded yet.'}
 `
-await write(path.join(TODAY, 'Overview.md'), overview)
-await write(path.join(TODAY, 'Deadlines.md'), deadlines)
-await write(path.join(TODAY, 'Tests.md'), tests)
-await write(path.join(TODAY, 'Grades.md'), grades)
+// The Hub's listings are replaced whole every run. One he has drawn on is set aside under a name of its own first: his ink
+// stays on the text it was drawn on, and the listing stays true (SPEC §20.129).
+async function writeListing(name, text) {
+  if (!DRY && await hasMarks(path.join(TODAY, `${name}.md`))) {
+    const own = await freeTitle(TODAY, `${name} (yours, ${today})`)
+    try { await movePage(ROOT, `Hub/Today/${name}.md`, `Hub/Today/${own}.md`, { recentMs: 0 }) } catch (e) { errors.push(`Hub/Today/${name} has something of yours on it and could not be set aside, so it was not updated: ${e.message}`); return }
+    log(`  Hub/Today/${name} has your notes: kept as "${own}"`)
+  }
+  await write(path.join(TODAY, `${name}.md`), text)
+}
+await writeListing('Overview', overview)
+await writeListing('Deadlines', deadlines)
+await writeListing('Tests', tests)
+await writeListing('Grades', grades)
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri']
 const schedule = `---
 kind: "summary"
@@ -894,13 +1008,14 @@ _From the syllabi and announcements; the calendar lives in slate/scripts/lib/ter
 |---|---|---|---|---|
 ${DAYS.flatMap(d => hub.schedule.filter(m => m.day === d).sort((a, b) => a.start.localeCompare(b.start)).map(m => `| ${d} | ${m.start ? `${m.start}–${m.end}` : 'tbc'} | ${m.course} | ${m.kind} | ${m.where || ''} |`)).join('\n')}
 `
-await write(path.join(TODAY, 'Schedule.md'), schedule)
+await writeListing('Schedule', schedule)
 await writeJson(path.join(TODAY, '_slate.json'), { order: ['Overview', 'Schedule', 'Next 7 days', 'Calendar', 'Deadlines', 'Tests', 'Grades'], label: 'Rewritten by the morning pass every day. Read, do not edit.' })
 await writeJson(path.join(HUB, '_slate.json'), { order: ['Today', 'Review'], color: '#2f6bff', label: 'The academic hub: courses, deadlines, tests, grades, all courses at once. Shown as the Home screen. Review holds the Sunday reviews.' })
 hub.sheets = Object.values(state.sheets).filter(x => !prevRun || (x.at || '') > prevRun)
 // The inbox (SPEC §20.37). Read again before writing: brain.mjs may have decided on an item while this ran, and its status on
 // disk wins; what this run found is added. What waits stays until Claude decides; a decided item leaves after thirty days.
 state.lastRun = hub.updatedAt
+state.videosLater = [...videosLater]   // the audit says these are coming, not missing
 // The hub goes with them, under the same lock. A page placed while this ran had its row followed in the _hub.json this
 // replaces (scripts/lib/move.mjs followHub); the row this run wrote for it still names the inbox, and follows here.
 await checkpoint(async () => {
@@ -910,6 +1025,7 @@ await checkpoint(async () => {
   await writeJson(path.join(HUB, '_hub.json'), hub)
 })
 const summary = { updatedAt: hub.updatedAt, courses: hub.courses.length, deadlines: hub.deadlines.length, tests: hub.tests.length, newAnnouncements: hub.news.length, newFiles: hub.files.length, newGrades: hub.grades.recent.filter(g => g.isNew).length, newSheets: hub.sheets.length, newPages: hub.pages.length, errors }
+if (videosLater.size) summary.videosLater = videosLater.size
 summary.brain = BRAIN
 summary.waiting = Object.values(inbox.items).filter(i => (i?.status || 'waiting') === 'waiting').length
 if (JSON_OUT) console.log(JSON.stringify(summary)); else log('\n' + JSON.stringify(summary, null, 2) + (DRY ? '\n(dry run, nothing written)' : ''))

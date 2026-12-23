@@ -8,6 +8,7 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { MARKS_JSON, NOTE, readMarks, cleanMarks, targetOf, applyMarks } from '../../scripts/lib/marks.mjs'
+import { withRowScores } from '../../scripts/lib/problems.mjs'
 
 export function register(app, ctx) {
   const { ROOT, wrap, HttpError, store } = ctx
@@ -33,6 +34,6 @@ export function register(app, ctx) {
       await store.atomicWrite(file, JSON.stringify({ _note: NOTE, version: 1, courses: doc.courses }, null, 2) + '\n')
       return doc.courses[key] || null
     })
-    res.json({ course: applyMarks(c, entry) })
+    res.json({ course: applyMarks(await withRowScores(c, ROOT), entry) })
   }))
 }

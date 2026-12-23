@@ -7,10 +7,11 @@
 //   ?now=YYYY-MM-DDTHH:MM freezes the clock (tests, a look at a future week); the memo is keyed by it too.
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { COURSES, weeks, weekFor, isoOf } from '../../scripts/lib/terms.mjs'
+import { COURSES, weeks, weekFor } from '../../scripts/lib/terms.mjs'
+import { torontoToday, torontoHM } from '../../src/toronto.js'
 import { SYLLABUS } from '../../scripts/lib/syllabus.mjs'
 import { expandMeetings, nextMeeting, testsFor, addDays, daysTo, inReadingWeek, inTerm } from '../../src/calendar.js'
-import { summarize } from '../../scripts/lib/problems.mjs'
+import { summarize, withRowScores } from '../../scripts/lib/problems.mjs'
 import { THIS as ED } from '../../src/edition.js'
 import { readMarks, applyMarks } from '../../scripts/lib/marks.mjs'
 import { readReview } from '../../scripts/lib/review.mjs'
@@ -32,12 +33,13 @@ const writeSig = (store, key) => { const dirs = [store.abs(key) + path.sep, stor
 const LINK_RE = /^- \[(.+?)\]\((https?:[^)\s]+)\)(?: · (.+))?\s*$/gm
 const DOC_RE = /\.(pdf)$/i
 const TRANSCRIPT_RE = /\.(transcript\.json|srt|vtt)$/i
+// ?now= is a wall-clock time on Toronto's clock, the timetable's; unset, it is Toronto's now, whatever zone the Mac is in
+// (SPEC §20.76). Either way the route holds it as 'YYYY-MM-DDTHH:MM', never as a Date read through the Mac's zone.
 const realDate = s => {
-  const d = new Date(s.length === 10 ? s + 'T12:00:00' : s + ':00')
+  const [y, m, d] = s.slice(0, 10).split('-').map(Number), [hh = 0, mi = 0] = s.slice(11).split(':').map(Number), t = new Date(Date.UTC(y, m - 1, d, hh, mi))
   // '2026-02-30' parses fine and means 2 March; only a value that round-trips is the day that was asked for.
-  return Number.isNaN(d.getTime()) || d.toLocaleDateString('en-CA') !== s.slice(0, 10) ? null : d
+  return t.getUTCFullYear() === y && t.getUTCMonth() === m - 1 && t.getUTCDate() === d && t.getUTCHours() === hh && t.getUTCMinutes() === mi
 }
-const hm = d => `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 
 export function register(app, ctx) {
   const { store, ROOT, wrap, q, HttpError, watch } = ctx
@@ -56,7 +58,7 @@ export function register(app, ctx) {
     const mk = `${key}|${nowParam}`, sig = writeSig(store, key)
     const hit = memo.get(mk)
     if (hit && Date.now() - hit.at < MEMO_MS && hit.sig === sig) return res.json(await hit.promise)
-    const now = nowParam ? new Date(nowParam.length === 10 ? nowParam + 'T12:00:00' : nowParam + ':00') : new Date()
+    const now = nowParam ? (nowParam.length === 10 ? nowParam + 'T12:00' : nowParam) : `${torontoToday()}T${torontoHM()}`
     const promise = build({ store, ROOT, HttpError, hubJson }, key, now)
     memo.set(mk, { at: Date.now(), sig, promise })
     promise.catch(() => memo.delete(mk))
@@ -69,9 +71,9 @@ async function build({ store, ROOT, HttpError, hubJson }, key, now) {
   const hub = await hubJson('_hub.json', null)
   if (!hub) throw new HttpError(404, 'Quercus has not been checked yet — press Check Quercus on Home')
   // his own marks and target over Quercus's (SPEC §21.12): the Mark card and the calculator read the same standing as Home
-  const course = applyMarks((hub.courses || []).find(c => c.key === key), (await readMarks(ROOT)).courses[key])
+  const course = applyMarks(await withRowScores((hub.courses || []).find(c => c.key === key), ROOT), (await readMarks(ROOT)).courses[key])
   if (!course) throw new HttpError(404, 'not a course')
-  const today = isoOf(now), nowStamp = `${today}T${hm(now)}`
+  const today = now.slice(0, 10), nowStamp = now
   const [state, queue, plan, problemsAll] = await Promise.all([
     hubJson('_sync-state.json', {}), hubJson('_study-queue.json', { ready: [], blocked: [] }), hubJson('_plan.json', null),
     summarize(ROOT, { today }).catch(e => { console.error('[course] problems summary failed:', e.message); return null }),
@@ -166,8 +168,8 @@ export async function weekRow(store, ROOT, key, w, today, curN, probCourse) {
 // This course's future tests, one per date, soonest first: src/calendar.js testsFor (syllabus ∪ Quercus, with the coverage
 // window) when terms.mjs knows the course, else the hub's rows. The syllabus detail after the title ('tutorial slot Tue
 // 3:10–5 pm') rides along as `detail`; the coverage COUNTS are the plan's word (plan.tests[]) — never re-derived here
-// (SPEC §20.4). The plan holds a course's next test and, where it keeps quizzes apart (FCS298), its next quiz too: each
-// test takes the coverage of its own date, or a quiz before the midterm left the midterm with none.
+// (SPEC §20.4). The plan holds a course's next test, its next quiz where it keeps quizzes apart (FCS298), and every other
+// test inside its horizon (SPEC §20.100): each test takes the coverage of its own date; one further off has none.
 function testsWithCoverage(key, course, hub, plan, today) {
   const term = course.term || COURSES[key]?.term || 'Y'
   let list

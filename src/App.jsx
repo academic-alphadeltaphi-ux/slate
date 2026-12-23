@@ -20,6 +20,7 @@ import CourseScreen from './components/CourseScreen.jsx'
 import WeekScreen from './components/WeekScreen.jsx'
 import Todo from './components/Todo.jsx'
 import Work from './components/Work.jsx'
+import StudyTime from './components/StudyTime.jsx'
 import WorkTimer from './components/WorkTimer.jsx'
 import Library from './components/Library.jsx'
 import AskPanel from './components/AskPanel.jsx'
@@ -33,6 +34,8 @@ import { noteNameOf } from './notes.js'
 import SaveAs from './components/SaveAs.jsx'
 import AddFiles from './components/AddFiles.jsx'
 import { THIS as ED } from './edition.js'
+import { torontoToday } from './toronto.js'
+import { windowTitle, EDIT_WINDOW } from './windowTitle.js'
 
 const ls = { get: (k, d) => { try { const raw = localStorage.getItem(k); return raw === null ? d : JSON.parse(raw) } catch { return d } }, set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch { } }, del: k => { try { localStorage.removeItem(k) } catch { } } }
 const uniqueName = (base, taken) => { let t = base, n = 2; const set = new Set(taken); while (set.has(t)) t = `${base} ${n++}`; return t }
@@ -233,9 +236,9 @@ function Shell() {
   const openWeek = (p, tab = null) => { setWeekTab(tab); setScreen('week:' + p.replace(/\.md$/, '')); setSearch(null) }
   // To do from the sidebar or an "All" is every day: a strip's narrowing lasted until its ×, on every later visit.
   const openScreen = s => { if (s === 'todo') { setTodoDay(null); setTodoCourse(null) } setScreen(s); setSearch(null) }
-  const openTodoDay = (d, course = null) => { setTodoDay(d); setTodoCourse(course); todoOn.current = new Date().toLocaleDateString('en-CA'); setScreen('todo'); setSearch(null) }
+  const openTodoDay = (d, course = null) => { setTodoDay(d); setTodoCourse(course); todoOn.current = torontoToday(); setScreen('todo'); setSearch(null) }
   // A past day stands only on the date it was clicked (a look back at Monday); once that day has gone too, it goes.
-  const todoNarrow = todoDay && (todoDay >= new Date().toLocaleDateString('en-CA') || todoOn.current === new Date().toLocaleDateString('en-CA')) ? todoDay : null
+  const todoNarrow = todoDay && (todoDay >= torontoToday() || todoOn.current === torontoToday()) ? todoDay : null
   // One step per place you land on, and a step the buttons themselves took is not pushed again.
   useEffect(() => {
     const here = JSON.stringify({ screen, pagePath, section })
@@ -284,10 +287,30 @@ function Shell() {
   // last clicked, so with the split open and the right pane active the rail docks beside the right canvas.
   const activePage = pane === 'right' && split ? rightPage : page
   const askRight = ED.ask && ask.open && pane === 'right' && !!split
-  // The window says which slate this is, and an edition with its own colour paints it over the accent tokens rather
-  // than forking the stylesheet — one rule, both themes, everything that reads --accent follows (SPEC §20.41).
+  // The window says which slate this is and what is in front (SPEC §20.79): re-read when a recording starts or stops
+  // (media events don't bubble, so they are caught on the way down), when a page is saved, and two minutes after, when
+  // the ✎ comes off. While the print overlay is up it says only the edition's name, the PDF's default file name.
+  const [titleTick, setTitleTick] = useState(0)
+  const lastEdit = useRef(0)
   useEffect(() => {
-    document.title = ED.name
+    let t
+    const bump = () => setTitleTick(n => n + 1)
+    const edit = () => { lastEdit.current = Date.now(); bump(); clearTimeout(t); t = setTimeout(bump, EDIT_WINDOW + 500) }
+    const media = ['play', 'pause', 'ended', 'emptied']
+    for (const e of media) document.addEventListener(e, bump, true)
+    window.addEventListener('slate:edit', edit)
+    return () => { for (const e of media) document.removeEventListener(e, bump, true); window.removeEventListener('slate:edit', edit); clearTimeout(t) }
+  }, [])
+  useEffect(() => {
+    const playing = [...document.querySelectorAll('video, audio')].some(m => !m.paused && !m.ended)
+    document.title = printing ? ED.name : windowTitle({ app: ED.name, screen, path: activePage?.path, title: activePage?.title, courses: courseList,
+      playing, writing: Date.now() - lastEdit.current < EDIT_WINDOW })
+    // The desktop app also hands it to its server for the logger, so Accessibility is not needed (SPEC §20.80).
+    if (navigator.userAgent.includes('Electron')) api.window(document.title)
+  }, [screen, activePage, courseList, printing, titleTick])
+  // An edition with its own colour paints it over the accent tokens rather than forking the stylesheet — one rule, both
+  // themes, everything that reads --accent follows (SPEC §20.41).
+  useEffect(() => {
     if (!ED.accent) return
     const el = document.documentElement
     el.style.setProperty('--accent', dark ? ED.accent.dark : ED.accent.light)
@@ -377,7 +400,7 @@ function Shell() {
           <header className="topbar">
             <button className="icon-btn" title="Toggle sidebar ⌘\\" onClick={() => setSidebarOpen(o => !o)}><Icon.sidebar /></button>
             {navBtns}
-            <span className="crumb">{screen === 'home' ? 'Home' : screen === 'todo' ? 'To do' : screen === 'work' ? "Today's work" : screen === 'notes' ? 'My notes' : screen === 'library' ? 'Library' : (
+            <span className="crumb">{screen === 'home' ? 'Home' : screen === 'todo' ? 'To do' : screen === 'work' ? "Today's work" : screen === 'study' ? 'Study time' : screen === 'notes' ? 'My notes' : screen === 'library' ? 'Library' : (
               <><span className="crumb-home" onClick={() => setScreen('home')}>Home</span>
                 {courseKey && <> › {courseKey}</>}
                 {weekPath && <> › <span className="crumb-home" onClick={() => openCourse(weekPath.split('/')[0])}>{weekPath.split('/')[0]}</span> › {weekPath.split('/')[2]}</>}
@@ -390,6 +413,7 @@ function Shell() {
           {screen === 'home' ? <Home onOpen={openPage} onOpenTitle={openTitle} onOpenSection={openSection} onOpenCourse={openCourse} onOpenTerm={openTerm} onScreen={openScreen} onTake={setTaking} onDay={openTodoDay} />
             : screen === 'todo' ? <Todo onOpen={openPage} onOpenCourse={openCourse} day={todoNarrow} course={todoNarrow ? todoCourse : null} onDay={setTodoDay} />
             : screen === 'work' && ED.work !== false ? <Work onOpen={openPage} onOpenCourse={openCourse} />
+            : screen === 'study' && ED.studyTime !== false ? <StudyTime onOpenWeek={openWeek} />
             : screen === 'notes' ? <Notes onOpen={openPageRaw} onOpenCourse={openCourse} onTake={() => setTaking(true)} />
             : screen === 'library' ? <Library onOpen={openPage} onOpenCourse={openCourse} onOpenWeek={openWeek} onOpenPair={openPair} onAdd={k => setAdding(k || true)} />
             : weekPath ? <WeekScreen key={weekPath} path={weekPath} initialTab={weekTab} onOpen={openPage} onOpenTitle={openTitle} onOpenPair={openPair} onOpenTerm={openTerm} onOpenCourse={openCourse} onOpenWeek={openWeek} />
@@ -448,9 +472,9 @@ function Shell() {
         onSave={v => actions.pageMeta({ kind: v.kind || null, tags: v.tags || [] })} />}
       {pageMenu && <ContextMenu at={pageMenu.at} items={pageMenu.items} onClose={() => setPageMenu(null)} />}
       {saving && page && <SaveAs page={page} onClose={() => setSaving(false)} />}
-      {adding && <AddFiles courses={courseList} today={new Date().toLocaleDateString('en-CA')} defaultCourse={typeof adding === 'string' ? adding : null}
+      {adding && <AddFiles courses={courseList} today={torontoToday()} defaultCourse={typeof adding === 'string' ? adding : null}
         onClose={() => setAdding(false)} onDone={() => loadTree()} />}
-      {taking && <NotePicker courses={courseList} today={new Date().toLocaleDateString('en-CA')} defaultCourse={typeof taking === 'string' ? taking : null}
+      {taking && <NotePicker courses={courseList} today={torontoToday()} defaultCourse={typeof taking === 'string' ? taking : null}
         onClose={() => setTaking(false)} onOpen={p => { setTaking(false); openPageRaw(p) }} />}
     </div>
     {printing && <div className="print-layer"><PrintView path={printing} onClose={() => setPrinting(false)} /></div>}

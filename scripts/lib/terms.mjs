@@ -1,9 +1,10 @@
-// Rendered by scripts/courses.mjs from nothing yet (setup writes Hub/_courses.json) on 2026-10-21T19:32:03.726Z — edit the JSON and run `node scripts/courses.mjs write`, never this file.
+// Rendered by scripts/courses.mjs from nothing yet (setup writes Hub/_courses.json) on 2026-12-23T16:59:58.004Z — edit the JSON and run `node scripts/courses.mjs write`, never this file.
 // Rendered by scripts/courses.mjs from Hub/_courses.json — do not edit by hand; edit the JSON and run
 // `node scripts/courses.mjs write`. The calendar, the courses and every helper below are what the app files things by:
 // the term weeks (Week 1 is the week of the first Monday; reading weeks are skipped in the numbering), the courses with
 // their Quercus ids, meeting times, tests and grading, and the date helpers every script shares (SPEC §21).
 import { THIS } from '../../src/edition.js'
+import { stampOf, torontoToday, torontoDayOf } from '../../src/toronto.js'
 
 export const COURSES = {}
 
@@ -34,27 +35,32 @@ export function weeks(term) {
   }
   return out
 }
-// The week a date belongs to (the last week whose Monday is on or before it), or null outside the term.
+// The week a date belongs to (the last week whose Monday is on or before it), or null outside the term. A stamp or a Date
+// is an instant and files by its Toronto day (SPEC §20.76): Quercus's '2026-09-21T01:30:00Z' is Sunday Sep 20, Week 2.
 export function weekFor(term, dateLike) {
-  const iso = typeof dateLike === 'string' ? dateLike.slice(0, 10) : isoOf(dateLike)
+  const iso = torontoDayOf(dateLike)
   let hit = null
   for (const w of weeks(term)) { if (w.monday <= iso) hit = w; else break }
   if (!hit) return null
   const end = day(hit.monday); end.setDate(end.getDate() + 13)   // a reading week still belongs to the week before it
   return iso <= isoOf(end) ? hit : null
 }
-// SLATE_TODAY pins the date for a suite whose fixtures live in one week (scripts/test-dayplan.mjs); unset, it is the clock.
-export const todayIso = () => (/^\d{4}-\d{2}-\d{2}$/.test(process.env.SLATE_TODAY || "") ? process.env.SLATE_TODAY : isoOf(new Date()))
+// SLATE_TODAY pins the date for a suite whose fixtures live in one week (scripts/test-dayplan.mjs); unset, it is Toronto's
+// date now, wherever the Mac is (SPEC §20.76).
+export const todayIso = () => (/^\d{4}-\d{2}-\d{2}$/.test(process.env.SLATE_TODAY || "") ? process.env.SLATE_TODAY : torontoToday())
 const addDaysIso = (iso, n) => { const d = day(iso); d.setDate(d.getDate() + n); return isoOf(d) }
 const weekdayOf = iso => ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][day(iso).getDay()]
 // Inside a reading week: the Monday through the Sunday after it.
 export const inReadingWeek = iso => READING.some(m => m <= iso && iso <= addDaysIso(m, 6))
 // Inside a term: from its first Monday to the Sunday of its last week (the break between terms is not).
 export const inTerm = iso => [FALL, WINTER].some(t => t.start <= iso && iso <= addDaysIso(t.end, 6))
+// The term a date is in ('Fall 2026', 'Winter 2027'), by the same window as inTerm; null between terms.
+export const termOf = iso => [FALL, WINTER].find(t => t.start <= iso && iso <= addDaysIso(t.end, 6))?.name || null
+// A meeting's room on a date (SPEC §20.113). A Y course can keep its day and hours and change rooms with the term, so a
+// meeting row may carry `whereIn: { 'Winter 2027': 'NL 6' }`; outside a term it names, the row's own `where` holds.
+export const whereOn = (m, iso) => (m?.whereIn && m.whereIn[termOf(iso)]) || m?.where || ''
 // A weekday inside a term that is neither a reading-week day nor a closure. Says nothing about which course meets.
 export const isClassDay = iso => inTerm(iso) && !inReadingWeek(iso) && !NO_CLASS.includes(iso) && !['Sat', 'Sun'].includes(weekdayOf(iso))
-// An ISO stamp in local time with the real offset, the way the app writes `created`.
-export function localStamp(d = new Date()) {
-  const off = -d.getTimezoneOffset(), sign = off >= 0 ? '+' : '-', pad = n => String(Math.abs(n)).padStart(2, '0')
-  return `${isoOf(d)}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${sign}${pad(Math.floor(Math.abs(off) / 60))}:${pad(Math.abs(off) % 60)}`
-}
+// An ISO stamp on Toronto's clock with Toronto's offset, the way the app writes `created` — "local" is the course's time,
+// not the Mac's (SPEC §20.76), so a stamp's first ten characters are the day every screen files it on.
+export const localStamp = (d = new Date()) => stampOf(d)

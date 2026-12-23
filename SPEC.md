@@ -176,8 +176,10 @@ Serializer conventions, settled by the spike in `spike/` (14 fixtures, `npm run 
 - History: every canvas action except typing (strokes, erasing, moves, resizes, deletions, hide,
   z-order, notes, drops) is undoable with `⌘Z` / `⌘⇧Z` or the pill's arrows, as whole snapshots.
   Text editing keeps TipTap's own undo while a block is focused.
-- Zoom: `⌘+`, `⌘−`, `⌘0` and pinch zoom the page only, from 50% to 300%, around the cursor. The
-  sidebar and bars never scale. Zoom is a view setting, not stored in files.
+- Zoom: `⌘+`, `⌘−`, `⌘0` and pinch zoom the page only, from 50% to 300% (the student's copy 25% to 500%).
+  A pinch keeps the page point under the cursor where it is; the keys and the pill's buttons keep
+  the centre of the view (§20.85). The sidebar and bars never scale. Zoom is a view setting, not
+  stored in files.
 - Element menu (right-click): open in a new tab, hide to a pill / show, bring to front, send to
   back, reveal in Finder, remove from page (file stays), delete file (to `.trash`). `hidden` and
   `z` are stored on the element. A hidden document takes its notes and ink with it; selected text
@@ -1481,7 +1483,7 @@ it was said, and waits for the transcript before telling the printer the page is
 section and *Markdown* gets it appended. The player's panel and all three exports read the transcript through one
 helper (`fetchTranscript`, Elements.jsx), so a copy carries the words the page shows.
 
-**A course added in term: CLA204.** the student enrolled in CLA204H1F, Introduction to Classical Mythology (Quercus 100005),
+**A course added in term: CLA204.** the student enrolled in CLA204H1F, Introduction to Classical Mythology (Quercus 100004),
 on 2026-09-10, the day after dropping POL106. Four things stood between a Quercus course and a slate notebook, and each
 was fixed rather than worked around:
 
@@ -2794,6 +2796,128 @@ the ported spec), and the guide template `scripts/lib/study-set/head.html` gaine
 readiness bars, nothing measured by it). It is a folder of the week, so it is drawn as one of the week's own categories
 (§20.30), with the bookmark and after the others.
 
+### 21.17 The server and the Mac's sync stay home (2026-11-03)
+
+The kit's guard (§21.3) had been failing since the morning run learned to run on a server (§20.87). Nothing ran it
+between releases, so nobody saw. It found nine things: the student's name and home folder in `scripts/server/` (the systemd
+units, `morning.sh`, its README) and in §20.87's text, and Latent's support address in §20.81. The guard did its job
+(no kit could be built), but the next release would have stopped on it.
+
+**What stays out of every kit.** `scripts/server/` (the server's wrapper, units, notes and assets sync, shadow report)
+and `scripts/mac-sync.mjs` (the Mac's half, §20.88) are one machine's plumbing for one person's server. A brother has
+no server, and the edition flag `notesSync` is off in every ADPHI edition, so `server/git.js` never starts
+`mac-sync.mjs`. `scripts/lib/sync-config.mjs` still ships, because `server/git.js` imports it, and it reads a
+`slate.config.json` switch that no kit writes. In the kit's SPEC, §20.81 (Latent: an edition without `studyTime`),
+§20.87 and §20.88 are dropped like §20.67–68: they describe the student's own setup, not a design a brother runs.
+
+**And the guard now runs with the suite.** `scripts/test-kit.mjs` (group `kit` in `npm test`) builds each ADPHI
+edition's Mac and Windows copy into a temporary folder, fails on any line the guard reports, and then removes the
+folder. A leak now shows at the merge that brings it in, not at the next release.
+
+### 21.18 The winter weeks of an installed copy (2026-12-22)
+
+**The problem.** §20.72 moved the winter's first Monday from Jan 4 to Jan 11 in the calendar every kit carries, and
+v2026.10.21 shipped it. A new install is right. An installed one was not: its notebooks were made by a release that
+counted from Jan 4, `add-course.mjs` only writes what it does not find, and `scripts/shift-winter.mjs` is written for one
+person's notebooks and was run by nothing. Reproduced with the two public releases: a copy set up on v2026.09.30-3 and
+updated to v2026.10.21 holds 25 winter week folders for a Y course instead of 12, `Week 14 (Jan 4)` … `Week 26 (Apr 5)` beside
+`Week 14 (Jan 11)` … `Week 25 (Apr 5)`, and `shift-winter.mjs` refuses that mix. A copy that never updated shows classes on
+Jan 4–8 that do not exist, and every winter week one number too high.
+
+**A week folder is its Monday.** `scripts/lib/winter-weeks.mjs` matches a folder by the date in its name and never by its
+number, so one rule covers every case — the old numbering alone, both at once, half of each after a run that was
+interrupted — and a notebook already on the calendar is not touched, however often it runs:
+- `Week 15 (Jan 11)` takes the name `Week 14 (Jan 11)`; where that folder exists it is merged into it, page by page. An
+  untouched scaffold page gives way to one with something on it.
+- **Two pages of one name are both kept**; the one that moves becomes `Slides (2)`, with its heading, its files and its ink. A
+  week's own page that collides goes into its week as `From Week 15 (Jan 11)`. Byte-identical pages become one.
+- The week of Jan 4 has no Monday to go to. Scaffold is set aside; anything filed or written in it goes to the first week.
+  Its Plan page goes only when every line on it is the plan pass's own and unticked.
+- What names a week follows: links and wikilinks in pages, the records in `Hub/` (the brain, the sync's memory, Problems, the
+  plan's state, the hub), a review flag by the week's name it carries. `Week 15 (Jan 11)` in a sentence is somebody's words
+  and stays. A task kept by week number goes one down if it was written before the new folders appeared, once; a task for a
+  class of Jan 4–8 goes to the same class a week later, and a date in its words with it.
+- No page's date changes, or Home would list every winter page as just edited.
+
+**Nothing is deleted, and a run may stop anywhere.** What leaves the notebook, and a first copy of every file rewritten, goes to
+`setup-downloads/winter-weeks-<when>/` with a journal, one line written before each step. `Hub/_winter-weeks.json` says
+`pending` from before the first move until the last record is written, so the next run finishes a step that was cut in the
+middle and goes on: the links, the tasks and the records are followed again from the journal, not from the folders, which
+by then look right. A file that cannot be written now holds up no other. That a task's number went down is said in
+`_brain.json` itself (`winter`), in the same write. `undoWeeks` reads the same journal backwards, by the same rules: a page
+written again at its old name keeps it and the one that comes back stands beside it; a file nobody touched since gets its
+copy back byte for byte; one that changed, or was written since, keeps its words and only its weeks' names go back.
+`test-winter.mjs` stops a run, and an undo, at every write they make and compares the notebook, file by file, with one that was
+never stopped. `scripts/sim/winter-random.mjs` runs random notebooks through both: every link opens the page it opened, and the
+undo is exact.
+
+**What the first review found (2026-12-22, `kit/release-notes/2026-12-winter.review.md`).** Moving forward lost nothing, but
+the first version's undo copied a page's old text over one written again at its old path, a run that failed after the moves
+never finished its links, and links to a page that had taken another name could open its twin. Each finding is a test. Four
+rules came out of it: a link is read in the course it is in, or names; a link inside a page that moved means the page
+beside it, renamed or not, and that is read once, so what he writes there later means what he sees; a week's heading keeps
+the words he added after it; and a text in a page's layout is his. A second look, at the rewritten code, added: the undo takes
+a page back whole, with the ink and the files it got since; a web address, a path outside the notebook and code are not links
+of the notebook; and an undo takes back the brain's mark only when its own run made it.
+
+**Where it runs.** In `setup.mjs courses write`, after the calendar is rendered and before `add-course.mjs`. That is on purpose: the
+update a brother runs is driven by the `update.mjs` he already has, which knows nothing of this, but the last thing it calls is
+the new release's `courses write`. `adopt` calls the same step (§21.14). A page typed in during the last ten seconds, or a file
+Windows will not let go (OneDrive, a PDF reader), stays where it is and is named; `run.mjs` runs the step again before the
+next morning's fetch. It never stops an update: a notebook half on each numbering is a case it handles, an app left
+half-built is not. `update.mjs --rollback` and `adopt --undo` undo it first (`lib/winter-back.mjs`), while the code that can is
+still there.
+
+**courses.json.** It is the student's, so it is touched twice at most and the first copy is kept beside the journal. A
+`calendar` that spells the old start (the first releases' example showed it) gets the new date, once per install, so a
+date put back on purpose stays. Winter week numbers in `syllabus` move one down only where they say which calendar they
+were counted on: a topic past the last week, or none for the first winter week while the second has one. Anything else — a
+topic list that could be either, a winter test's "Weeks 13–18" — is not guessed: it is listed in `Hub/_winter-weeks.json`, the
+morning's `fetch` hands the list to the session (`winter`), and `winter-weeks.mjs --checked` closes it. The next morning
+note says in one line that the weeks were renumbered.
+
+**The scenarios' day.** The personas were written for one week of September and the suite ran on the machine's date, so every week
+of the term moved it further from what it checks (§21.5): deadlines turned late, and over the break there would be no
+class to write a task for. `scenarios.mjs` now gives every simulated computer one day, `SLATE_TODAY=2026-09-22`, a scenario that
+needs another names it, and the three places that still asked the machine (the audit's fourteen days, setup's academic
+year, the suite's own "Last morning: 2026") no longer do. What measures time gone by, a lock or a cadence, keeps the real
+clock. `--machine-date 2027-06-15` runs the suite as if the machine's own clock said that day (`sim/machine-date.mjs`, a preload
+for every node process under it), which is how "passes on any day" is checked rather than believed.
+
+**On the server.** `security`, `codesign`, `plutil`, `sips`, `iconutil`, `ditto` and `sw_vers` have stand-ins
+(`sim/mac-stubs.mjs`) used only where the machine is not a Mac, so the whole suite runs on Linux too. The run that decides a
+release is still the Mac's: a stand-in signs nothing. `brother.mjs` needs the Mac's own Quercus key and stays there.
+
+**What the walkthrough found (2026-12-23).** A live Claude set the kit up again from "set me up" (§21.11), 10 of 10 steps. The two faults
+it met are in the update, the road this release depends on. `update.mjs --help` took the update, because an unknown flag was ignored: it now
+refuses one, like every script (§20.20). And an update that stopped after the swap (npm with no network, an app that would not build)
+said "run it again", and run again it answered "up to date", because the stamp already named the new release: `update.json` now says
+whether it was `done`, and the next `update.mjs` finishes it. The updater a brother has today writes no `done`; there, an app built
+before the swap says it was not finished, so this release can finish its own update. A course added after setup needs
+`courses fetch` first, or `courses write` refuses its id; the kit's CLAUDE.md now says so, for the half-courses of January. The past
+is said as the past ("94 days ago", not "in -94 days"). The walk's world has no GitHub any more. `brother.mjs`, on a real Quercus at the
+end of a term, met the fetch's four minutes: a term of lecture videos is 4.6 GB, 662 MB of it came, and the fetch was stopped before anything could be
+filed; the place it kept made that eight rounds. A brothers' check now gives videos 75 seconds of its four minutes (`SLATE_VIDEO_MS`,
+`run.mjs`) and leaves the rest to the next ones; the first fetch, at setup, takes no video at all and has nine minutes, the ten of the
+guide less one. The audit calls such a video "to come", and setup says so. A fetch that is stopped all the same says to run the step again, and the simulation does.
+
+**What the public tree said (2026-12-23).** The guard passed the first build, and reading that build found what it does not look for: every
+entry of §20 written since the last release went in with the student's name replaced and everything else readable, among them a test missed,
+a course dropped, the winter's courses with their Quercus ids, and where he was that month. An entry of §20 from 20.74 on now stays home unless
+`kit.mjs` names it, so a new one is private until somebody decides otherwise; the guard refuses his assistants' names, his private channels and
+those places; every course id written in the course file counts, in a comment too; and `test-kit.mjs` reads the built tree for all of it. `publish.mjs` makes one commit on top of the public one, so a build that was
+thrown away is not in the history that goes out, and `--push` refuses more than one.
+
+**The `winter` scenario** is the reproduction turned into a test. It installs the real v2026.09.30-3 zip, set up by its own
+`setup.mjs`; one copy goes straight to this kit, two go through the real v2026.10.21 first and hold both numberings (a Y course
+and an S course). Each has his words, his ink, a file and a task in weeks that move, and each is updated by the updater it
+came with. Then the next two mornings, `--rollback`, and the update again. The `adopt`
+scenario's earlier copy counts its winter from Jan 4 too: twelve weeks after the carry-over, its own thirteen after `--undo`. `scripts/test-winter.mjs` (group `winter`) holds
+the moving itself, collisions, locked folders and the undo byte for byte.
+
+`shift-winter.mjs` stays home (`kit.mjs`, NEVER): it renumbers by syllabus key as well as by date, for courses whose
+Problems and Textbook shelves were placed that way, which no brother's copy can have.
+
 ## 20.56 The gated page and the open stream (2026-09-18)
 
 §20.53 recorded that MyMedia "sends anyone without a UTORid session to its login page, so a video's page holds the
@@ -3385,7 +3509,7 @@ The assumed windows end at the test's week: ECO208 Midterm 3 13–19, ECO227 Tes
 its ECO227 keys were already right for the new start. The template, `DEFAULT_CALENDAR`, the kit's example and the
 personas carry the new calendar, so a kit built from here is right; a brother's install whose `courses.json` spells the
 old winter out keeps it until that file changes, and its notebook keeps its scaffolded Week 14 (Jan 4) until
-`scripts/shift-winter.mjs` runs there (not shipped in an update yet).
+an update brings it over (§21.18).
 
 **A course's own numbers.** `pageWeek` filed a synced page titled "13: Welfare Economics" in slate's Week 13 by its
 number; ECO206's 13 is Jan 13, slate's Week 14. `COURSES[k].skipsWeeks` names the slate weeks a course has no number
@@ -4029,14 +4153,18 @@ preparation parked on Thursday, because `_plan.json` → `tests` held one test p
   tomorrow redrafted with Quiz 1 in them (10 and 8 turns, $1.32 and $1.11, against 40 and $4.76 in the morning).
 - *Effort xhigh for the team*: `.claude/agents/slate-course.md`, `slate-critic.md`, `slate-day-lead.md` — Opus, `effort:
   xhigh`, each with only the tools its role needs (the course agent and the critic have no Write or Edit). A definition's
-  `effort` overrides the session's; the 07:00 coordinator itself stays at the scheduled default, the Sync button runs
-  `claude -p … --effort xhigh`.
+  `effort` overrides the session's; the Sync button runs `claude -p … --effort xhigh`. The 07:00 coordinator ran at the
+  scheduled default until 2026-10-06: the app's task registry has no effort field, so a run gets the model's catalog
+  default (Opus 5.5: medium), whatever `effortLevel` says. Since then the untracked `.claude/settings.local.json` sets
+  `env.CLAUDE_CODE_EFFORT_LEVEL=xhigh`, which outranks the app's value for everything started in the repo — scheduled
+  runs, interactive sessions (the effort picker can no longer lower them) and the server's `claude -p` children (Check
+  my work goes from high to xhigh). Delete the file to undo.
 - *A code check the agents must answer*: `brain.mjs check [--course C] [--all]` (`scripts/lib/check.mjs`, suite
   `check`) — per open task: link on disk / not the course home / not a Problems page / a graded hand-in's own URL; the
   class exists and is not cancelled; the level against the date (due within a day → crucial, marked within three or the
   course's next class → important) and the missed-task rule both ways; minutes against the linked words (150 a minute, a
   deck 60; flagged a quarter short from 1,500 words, or more than three times over); a duplicate (same page, words that
-  overlap); documents last week to next week with no `for:`. Tuned on the live notes from 25 flags to 7, all real
+  overlap, §20.123 and §20.130); documents last week to next week with no `for:`. Tuned on the live notes from 25 flags to 7, all real
   questions. The course agent answers every flag and returns a `ledger:` line for every open task; the critic treats an
   unanswered flag or a missing ledger line as a must-fix.
 - *A stricter coordinator*: the team's agent types; a recheck is a new critic agent it waits for, the last fix always

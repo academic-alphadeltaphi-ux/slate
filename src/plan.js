@@ -1,13 +1,14 @@
 // The plan model (SPEC §20.3): the announcement grammar, placement on meetings, the tasks a class wants done
-// before it, the append-only merge of a week's `Plan` page, coverage counts against the next test, and the
+// before it, the append-only merge of a week's `Plan` page, coverage counts against the tests ahead, and the
 // renderers for Hub/_plan.json and Hub/Today/Next 7 days.md. Pure and browser-safe (the src/grade.js pattern):
 // scripts/plan.mjs, server/routes/plan.js and the client import it; nothing here touches disk or Date.now().
 // Meetings come from src/calendar.js (the one expansion); problem phrases are handed to src/problems.js.
 import { COURSES, weeks, weekFor, TERMS } from '../scripts/lib/terms.mjs'
 import { SYLLABUS } from '../scripts/lib/syllabus.mjs'
-import { expandMeetings, nextTest, coverageWindow, syllabusWeekN, addDays, weekdayOf, daysTo, relDay, shortIso } from './calendar.js'
+import { expandMeetings, classKinds, testsAhead, coverageWindow, syllabusWeekN, addDays, weekdayOf, daysTo, relDay, shortIso } from './calendar.js'
 import { fold, keyOf, extractProblemRefs, summarizeBlocks, HEADING as PROBLEMS_HEADING } from './problems.js'
 import { THIS as ED } from './edition.js'
+import { partsOf } from './toronto.js'
 
 export const HORIZON_DAYS = 14, SHOW_DAYS = 7
 export const PLAN_HEADING = '## Before class'
@@ -25,17 +26,17 @@ export const planPageRel = (courseKey, week) => `${courseKey}/${week.dir}/Plan.m
 export const problemsPageRel = (courseKey, week) => `${courseKey}/${week.dir}/Problems.md`
 // The heading of a meeting's task group: `### Tue Sep 15 · Tutorial`.
 export const meetingLabel = m => `${weekdayOf(m.date)} ${shortIso(m.date)} · ${m.kind}`
+// The headings a meeting's group may still have on its page from another kind of the same day (SPEC §20.93): what it was
+// before Claude said it is another kind that day, or before that word was undone. `taken`: the kinds the course's other
+// meetings of that day show, whose headings are theirs.
+export const meetingAliases = (m, kinds, taken = []) => kinds.filter(k => k !== m.kind && !taken.includes(k)).map(k => meetingLabel({ date: m.date, kind: k }))
 // The textbook as a task names it: a parenthesised acronym wins ("(WMS)"), else the text before the first comma.
 export const textbookName = courseKey => { const t = String(COURSES[courseKey]?.textbook || ''); const a = /\(([A-Z]{2,6})\)/.exec(t); return a ? a[1] : (t.split(',')[0].trim() || 'the textbook') }
 const codeOf = courseKey => COURSES[courseKey]?.code || courseKey.replace(/\s+/g, '').slice(0, 6)
 const longDay = { Mon: 'Monday', Tue: 'Tuesday', Wed: 'Wednesday', Thu: 'Thursday', Fri: 'Friday', Sat: 'Saturday', Sun: 'Sunday' }
-// The local date and time of an ISO stamp ('2026-09-25T03:59:00Z' → Sep 24 23:59 in Toronto); a date-only string is itself.
-export const localParts = iso => {
-  const v = String(iso || '')
-  if (!/T/.test(v)) return { date: v.slice(0, 10), time: null }
-  const d = new Date(v); if (Number.isNaN(d.getTime())) return { date: v.slice(0, 10), time: v.slice(11, 16) || null }
-  return { date: `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`, time: `${pad2(d.getHours())}:${pad2(d.getMinutes())}` }
-}
+// The Toronto date and time of an ISO stamp ('2026-09-25T03:59:00Z' → Sep 24 23:59), whatever zone the Mac is in (SPEC
+// §20.76); a date-only string is itself. Every deadline row, its day and the fold onto its task read a stamp through this.
+export const localParts = partsOf
 const firstLine = md => (String(md || '').split('\n').find(l => l.trim() !== '') || '').trimEnd()
 
 // ---- 1. the announcement grammar (SPEC §20.3) ------------------------------------------------------------------
@@ -376,14 +377,15 @@ const kindOfText = s => (/^read\b/i.test(s) ? 'read' : /^watch\b/i.test(s) ? 'wa
 // ` → ` are the task's key, so a link can change without the line losing its tick.
 const linkText = link => (/^https?:\/\//.test(link) ? link : `[[${String(link).split('/').pop().replace(/\.md$/, '')}]]`)
 export const claudeLine = t => `${t.what}${t.link ? ` → ${linkText(t.link)}` : ''}`
+// A task names its class by { date, kind }: the timetable's kind, or the kind Claude says the class is that day (§20.93).
 export function claudeTasks(brain, { courseKey, meeting = null, week = null }) {
   return Object.values(brain?.tasks || {})
     .filter(t => t && !t.withdrawn && t.courseKey === courseKey && (meeting
-      ? t.attach?.class?.date === meeting.date && t.attach.class.kind === meeting.kind
+      ? t.attach?.class?.date === meeting.date && (t.attach.class.kind === meeting.kind || (!!meeting.was && t.attach.class.kind === meeting.was))
       : !!week && t.attach?.week === week.n))
     .sort((a, b) => String(a.at || '').localeCompare(String(b.at || '')))
     .map(t => ({ text: claudeLine(t), kind: t.kind || 'other', due: t.due || null, dueTime: t.dueTime || null,
-      claude: { id: t.id, level: t.level || 'normal', reason: t.reason || null, link: t.link || null, source: t.source || null, graded: t.graded ?? null, done: t.done || null,
+      claude: { id: t.id, at: t.at || null, level: t.level || 'normal', reason: t.reason || null, link: t.link || null, source: t.source || null, graded: t.graded ?? null, done: t.done || null,
         // How long it takes the student, his share of the mark, whether it must be done in one sitting: the day (SPEC §22) and the
         // task sheet read these off the row, so a task that loses them is packed at the kind's default instead. `minutes: 0`
         // means it happens in the room and must survive as 0, so these are `??`, never `||`.
@@ -406,22 +408,28 @@ const REPLY_RE = /\brepl(?:y|ies|ying)\b/i
 // before Quiz 1 opens" is not. And the title must carry a number, so "Participation" never matches every participation task.
 const HAND_IN_KINDS = new Set(['quiz', 'due', 'participation', 'write'])
 const onDay = stamp => { const d = localParts(stamp).date; return d ? `${weekdayOf(d)} ${shortIso(d)}` : null }
+// What is in proves only a task it could have done (SPEC §20.125): never a task Claude set once the item was already in —
+// that one asks for what comes after it (go over the mark, a regrade) — and never a review, since going over a thing is
+// not handing it in. A Crowdmark mark reaches Quercus as a submission stamped at the sync, so `submittedAt` can be the mark.
+const setAfter = (task, inAt) => Date.parse(task?.claude?.at || '') > Date.parse(inAt || '')
 // doneEvidence(task, { handedIn, sets }) → { why, by: 'claude' | 'quercus' | 'problems' } or null.
 // handedIn: the course's Hub/_hub.json → handedIn rows (scripts/quercus-sync.mjs); sets: [{ set, week, done }] (the WebAssign
 // sets of the outline and whether their Problems row is ticked).
 export function doneEvidence(task, { handedIn = [], sets = [] } = {}) {
   if (task?.claude?.done) return { why: `Claude: ${task.claude.done.reason || 'done'}`, by: 'claude' }
+  if (task?.kind === 'review') return null
   const link = normUrl(taskLink(task)), words = taskWords(task?.text)
   for (const h of handedIn || []) {
     const byLink = !!link && (h.urls || []).some(u => normUrl(u) === link)
     if (h.kind === 'discussion') {
       if (!byLink) continue
       const reply = REPLY_RE.test(words), at = reply ? h.posted?.reply : h.posted?.initial
-      if (at) return { why: `${reply ? 'your reply' : 'your post'} is on the Quercus forum (${onDay(at)})`, by: 'quercus' }
+      if (at && !setAfter(task, at)) return { why: `${reply ? 'your reply' : 'your post'} is on the Quercus forum (${onDay(at)})`, by: 'quercus' }
       continue
     }
     const byName = !byLink && /\d/.test(h.title || '') && (HAND_IN_KINDS.has(task?.kind) || task?.claude?.graded === true) && mentions(words, h.title)
     if (!byLink && !byName) continue
+    if (setAfter(task, h.submittedAt || h.gradedAt)) continue
     return { why: h.score != null ? `Quercus has it graded${h.points ? `: ${h.score}/${h.points}` : ''}` : h.submittedAt ? `handed in on Quercus ${onDay(h.submittedAt)}` : h.excused ? 'excused on Quercus' : 'handed in on Quercus', by: 'quercus' }
   }
   for (const s of sets || []) if (s.done && mentions(words, s.set)) return { why: `${s.set} is ticked on the ${s.week || 'week'}'s Problems page`, by: 'problems' }
@@ -463,6 +471,9 @@ export const renderContainer = groups => [PLAN_HEADING, '', ...groups.map(render
 // An `auto: { why }` task (SPEC §20.69) is ticked once: `autoPrev` ({ 'groupKey|taskKey': … }, the page's memory in
 // _plan-state.json) holds the lines already ticked that way, and one the student has unticked since stays as he left it. The ticks
 // made now come back as `ticked: [{ group, key, text, why }]`.
+// A group whose heading is not on the page takes the page's group under one of its `aliases` (the same day under another
+// kind, SPEC §20.93) when no group given here has that heading as its own: the heading line is rewritten, and its lines,
+// ticks and memory stay. Those come back as `renamed: [{ from, to }]` (labels), so the caller moves its `auto` memory too.
 export function mergeContainer(oldMd, groups, prev = {}, autoPrev = {}) {
   const base = String(oldMd || '').trim() ? String(oldMd || '') : PLAN_HEADING
   const p = parsePlanBlock(base)
@@ -470,10 +481,18 @@ export function mergeContainer(oldMd, groups, prev = {}, autoPrev = {}) {
   const inserts = new Map()   // line index → lines to insert after it
   const generated = {}, ticked = []
   const after = (i, ls) => { if (!inserts.has(i)) inserts.set(i, []); inserts.get(i).push(...ls) }
-  const autoTick = (gk, label, t) => { if (!t.auto || autoPrev?.[`${gk}|${t.key}`]) return false; ticked.push({ group: label, key: t.key, text: t.text, why: t.auto.why || null }); return true }
+  const autoTick = (gks, label, t) => { if (!t.auto || gks.some(gk => autoPrev?.[`${gk}|${t.key}`])) return false; ticked.push({ group: label, key: t.key, text: t.text, why: t.auto.why || null }); return true }
+  const own = new Set(groups.map(s => groupKey(s.label))), renamed = new Map(), renames = []
+  for (const s of groups) {
+    if (!s.aliases?.length || p.groups.some(g => g.key === groupKey(s.label))) continue
+    const keys = new Set(s.aliases.map(groupKey))
+    const g = p.groups.find(x => keys.has(x.key) && !own.has(x.key) && !renamed.has(x.key)); if (!g) continue
+    renamed.set(g.key, s); renames.push({ from: g.label, to: s.label }); lines[g.start] = `### ${s.label}`
+  }
   for (const g of p.groups) {
-    const spec = groups.find(s => groupKey(s.label) === g.key)
-    const prevKeys = new Set(prev?.[g.key] || [])
+    const spec = groups.find(s => groupKey(s.label) === g.key) || renamed.get(g.key)
+    const gk = spec ? groupKey(spec.label) : g.key, label = spec ? spec.label : g.label, gks = gk === g.key ? [gk] : [gk, g.key]
+    const prevKeys = new Set(gks.flatMap(k => prev?.[k] || []))
     const now = spec ? spec.tasks.map(t => ({ ...t, key: taskKey(t.text) })) : []
     const nowKeys = new Set(now.map(t => t.key))
     for (const t of g.tasks) {
@@ -487,7 +506,7 @@ export function mergeContainer(oldMd, groups, prev = {}, autoPrev = {}) {
         // wrote, or one of the student's, is left as it is.
         if (s.claude && s.text !== text) text = s.text
         if (s.tick && !done) done = true
-        else if (!done && autoTick(g.key, g.label, { ...s, text })) done = true
+        else if (!done && autoTick(gks, label, { ...s, text })) done = true
       }
       else if (prevKeys.has(t.key) && !t.done && !t.stale) text = text + STALE
       if (text !== t.text || done !== t.done) lines[t.line] = `- [${done ? 'x' : ' '}] ${text}`
@@ -495,27 +514,28 @@ export function mergeContainer(oldMd, groups, prev = {}, autoPrev = {}) {
     const missing = now.filter(t => !g.tasks.some(x => x.key === t.key))
     if (missing.length) {
       // after the group's last task (the list grows), else right under the heading (keeping the blank line the editor writes)
-      const rendered = missing.map(t => renderTask(t, !!t.tick || autoTick(g.key, g.label, t)))
+      const rendered = missing.map(t => renderTask(t, !!t.tick || autoTick(gks, label, t)))
       if (g.tasks.length) after(g.tasks[g.tasks.length - 1].line, rendered)
       else if (lines[g.start + 1] !== undefined && lines[g.start + 1].trim() === '' && g.start + 1 < g.end) after(g.start + 1, rendered)
       else after(g.start, ['', ...rendered])
     }
     // memory: what is generated now, plus what was generated before and is still a line on the page (so a task can be
     // marked the day the student unticks it, or cleaned the day it comes back); a group without a spec keeps its memory
-    if (spec) generated[g.key] = [...new Set([...nowKeys, ...[...prevKeys].filter(k => g.tasks.some(t => t.key === k))])]
+    if (spec) generated[gk] = [...new Set([...nowKeys, ...[...prevKeys].filter(k => g.tasks.some(t => t.key === k))])]
     else if (prevKeys.size) generated[g.key] = [...prevKeys]
   }
   const out = []
   lines.forEach((l, i) => { out.push(l); if (inserts.has(i)) out.push(...inserts.get(i)) })
+  const took = new Set(renamed.values())
   for (const s of groups) {
     const k = groupKey(s.label)
-    if (p.groups.some(g => g.key === k) || !s.tasks.length) continue
+    if (p.groups.some(g => g.key === k) || took.has(s) || !s.tasks.length) continue
     while (out.length && out[out.length - 1].trim() === '') out.pop()
-    out.push('', ...renderGroup({ label: s.label, tasks: s.tasks.map(t => ({ ...t, tick: !!t.tick || autoTick(k, s.label, { ...t, key: taskKey(t.text) }) })) }).split('\n'))   // a blank line before the heading and after it, the shape the editor writes
+    out.push('', ...renderGroup({ label: s.label, tasks: s.tasks.map(t => ({ ...t, tick: !!t.tick || autoTick([k], s.label, { ...t, key: taskKey(t.text) }) })) }).split('\n'))   // a blank line before the heading and after it, the shape the editor writes
     generated[k] = s.tasks.map(t => taskKey(t.text))
   }
   const md = out.join('\n').replace(/\s+$/, '')
-  return { md, generated, ticked }
+  return { md, generated, ticked, renamed: renames }
 }
 // flipTask(md, key, to) → md with the first depth-0 task whose taskKey is `key` flipped, or null when absent. With `to`
 // (true: ticked, false: not) it is set rather than flipped — md unchanged when it already stands so: the timer's Done
@@ -586,21 +606,17 @@ export function coverageLine(test, today) {
 // The start of the term that has begun most recently — the plan looks back to it (SPEC §20.54).
 export const termStart = today => { const starts = Object.values(TERMS).map(t => t.start).sort(); return starts.filter(s => s <= today).pop() || starts[0] }
 export function buildPlan(inputs) {
-  const { today, days = HORIZON_DAYS, announcements = [], hub = null, calendar = null, sheets = [], planPages = {}, problemsPages = {}, topicPages = {}, lectures = {}, recordings = {}, sheetPages = {}, state = { pages: {} } } = inputs
+  const { today, days = HORIZON_DAYS, announcements = [], hub = null, calendar = null, sheets = [], planPages = {}, problemsPages = {}, topicPages = {}, lectures = {}, recordings = {}, sheetPages = {}, state = { pages: {} }, ticked = null } = inputs
   const from = today, to = addDays(today, days - 1)
   // The window looks back as well as ahead (SPEC §20.54): a class or a week whose day has passed still holds what was not
   // done, and that stays on To do, at its own level, until it is ticked — however far back, to the start of the term.
   // `from`/`days` still bound the days board and Next 7 days; `since` bounds the meetings and the weeks' work.
   const since = inputs.since || termStart(today)
-  const all = expandMeetings(since < addDays(today, -21) ? since : addDays(today, -21), to)
   // Claude as the brain (SPEC §20.37): no grammar reads the announcements and no outline hands out tasks; Claude's word on
-  // a class — cancelled, or what it is about — lands on the meeting. A class the calendar already cancels stays cancelled.
+  // a class — cancelled, what it is about, what kind of class it is that day and where (§20.93) — lands on the meeting, in
+  // the one expansion. A class the calendar already cancels stays cancelled.
   const brain = inputs.brain?.enabled ? inputs.brain : null
-  if (brain) for (const [id, c] of Object.entries(brain.classes || {})) {
-    const m = all.find(x => x.id === id); if (!m || !c) continue
-    if (c.cancel && !m.cancelled) m.cancelled = c.cancel
-    if (c.topic) m.topic = { text: c.topic, source: 'claude', page: null }
-  }
+  const all = expandMeetings(since < addDays(today, -21) ? since : addDays(today, -21), to, { classes: brain?.classes || null })
   // announcements → placement
   const placed = new Map(), issues = [], quotesByWeek = new Map()
   const recent = addDays(today, -21)
@@ -633,13 +649,27 @@ export function buildPlan(inputs) {
     evidence.set(courseKey, ev)
     return ev
   }
-  const withEvidence = (courseKey, list) => { for (const t of list) { const ev = doneEvidence(t, evidenceOf(courseKey)); if (ev) t.auto = ev } return list }
+  // A task he ticked before its Plan page was written (SPEC §20.74) is evidence too: Hub/_ticked.json holds the tick under
+  // the row's id (`<meeting or week id>|<task key>`), and the page's line is ticked once, when it is written.
+  const tickedId = (rowOf, t) => !!(rowOf && ticked?.[`${rowOf}|${taskKey(t.text)}`])
+  const withEvidence = (courseKey, list, rowOf = null) => { for (const t of list) { const ev = doneEvidence(t, evidenceOf(courseKey)) || (tickedId(rowOf, t) ? { why: 'you ticked it in Slate', by: 'you' } : null); if (ev) t.auto = ev } return list }
   // A line the morning pass ticked says why on its row (the task sheet shows it); one the student ticked himself carries nothing.
   const autoOf = (rel, gk, t) => (t.done ? state.pages?.[rel]?.auto?.[`${gk}|${t.key}`] || null : null)
   const sheetBefore = (courseKey, date) => sheets.filter(s => s.courseKey === courseKey && s.date < date).sort((a, b) => a.date.localeCompare(b.date)).pop() || null
   const deckBefore = (courseKey, date) => Object.values(lectures[courseKey] || {}).flat().filter(d => d.date && d.date < date).sort((a, b) => a.date.localeCompare(b.date)).pop() || null
   // meetings in the horizon, with their generated tasks
   const horizon = all.filter(m => m.date >= since && m.date <= to)
+  // A meeting's group on its Plan page: its heading, or the heading of the same day under another kind that no meeting of
+  // the page has as its own (SPEC §20.93) — the group mergeContainer renames for it.
+  const kinds = classKinds(), ownHeads = new Map()
+  for (const m of horizon) if (m.week) { const rel = planPageRel(m.courseKey, m.week); if (!ownHeads.has(rel)) ownHeads.set(rel, new Set()); ownHeads.get(rel).add(groupKey(meetingLabel(m))) }
+  const aliasesOf = m => meetingAliases(m, kinds, all.filter(x => x !== m && x.courseKey === m.courseKey && x.date === m.date).map(x => x.kind))
+  const pageGroupOf = (m, rel, md) => {
+    const mine = groupKey(meetingLabel(m)), keys = parsePlanBlock(md).groups.map(g => g.key)
+    if (keys.includes(mine)) return mine
+    const alias = new Set(aliasesOf(m).map(groupKey))
+    return keys.find(k => alias.has(k) && !ownHeads.get(rel)?.has(k)) || mine
+  }
   const specsByWeek = new Map()   // `${courseKey}|${n}` → { courseKey, week, groups: [{ meeting, label, tasks }] }
   const meetings = horizon.map(m => {
     const entry = m.week ? SYLLABUS[m.courseKey]?.weeks?.[syllabusWeekN(m.courseKey, m.kind, m.week.n)] || null : null
@@ -651,31 +681,32 @@ export function buildPlan(inputs) {
     const firstOfWeek = !m.cancelled && !all.some(x => x.courseKey === m.courseKey && !x.cancelled && x.week?.n === m.week?.n && x.date < m.date)
     const sheet = sheetBefore(m.courseKey, m.date), deck = deckBefore(m.courseKey, m.date)
     const items = placed.get(m.id) || []
-    const generated = withEvidence(m.courseKey, m.cancelled ? [] : brain ? claudeTasks(brain, { courseKey: m.courseKey, meeting: m }) : tasksFor(m, { items, entry, problemsWeek, topicPage: m.week ? (topicPages[m.courseKey]?.[m.week.n] || [])[0] || null : null, sheet, deck, prevDate: prev?.date || null, firstOfWeek, problemsRows: pr?.rows || null }))
+    const generated = withEvidence(m.courseKey, m.cancelled ? [] : brain ? claudeTasks(brain, { courseKey: m.courseKey, meeting: m }) : tasksFor(m, { items, entry, problemsWeek, topicPage: m.week ? (topicPages[m.courseKey]?.[m.week.n] || [])[0] || null : null, sheet, deck, prevDate: prev?.date || null, firstOfWeek, problemsRows: pr?.rows || null }), m.id)
     const planRel = m.week ? planPageRel(m.courseKey, m.week) : null
     if (m.week) {
       const k = `${m.courseKey}|${m.week.n}`
       if (!specsByWeek.has(k)) specsByWeek.set(k, { courseKey: m.courseKey, week: weekOf(m.courseKey, m.week.n) || m.week, groups: [] })   // the full week (span, monday), not the meeting's { n, label, dir }
-      specsByWeek.get(k).groups.push({ meeting: m.id, label: meetingLabel(m), tasks: generated })
+      specsByWeek.get(k).groups.push({ meeting: m.id, label: meetingLabel(m), aliases: aliasesOf(m), tasks: generated })
     }
     // tasks as the page has them (the student's lines included), else the generated ones as a preview
     const page = planRel ? planPages[planRel] : null
-    let before = generated.map(t => ({ text: t.text, key: taskKey(t.text), done: false, kind: t.kind, generated: true, stale: false, pending: true, ...(t.claude ? { claude: t.claude } : {}) })), planBlock = null, tasks = null
+    let before = generated.map(t => ({ text: t.text, key: taskKey(t.text), done: tickedId(m.id, t), kind: t.kind, generated: true, stale: false, pending: true, ...(t.claude ? { claude: t.claude } : {}) })), planBlock = null, tasks = null
     if (page) {
       const bi = findPlanBlock(page.blocks, state.pages?.[planRel]?.blockId)
       if (bi >= 0) {
         planBlock = page.blocks[bi].id || null
-        const gen = new Set(state.pages?.[planRel]?.generated?.[groupKey(meetingLabel(m))] || [])
-        const mine = planTasks(page.blocks[bi].md).filter(t => t.groupKey === groupKey(meetingLabel(m)))
+        const pgk = pageGroupOf(m, planRel, page.blocks[bi].md)
+        const gen = new Set(state.pages?.[planRel]?.generated?.[pgk] || [])
+        const mine = planTasks(page.blocks[bi].md).filter(t => t.groupKey === pgk)
         if (mine.length) {
-          before = mine.map(t => { const g = generated.find(x => taskKey(x.text) === t.key), auto = autoOf(planRel, groupKey(meetingLabel(m)), t); return { text: t.text, key: t.key, done: t.done, kind: g?.kind || 'other', generated: gen.has(t.key) || !!g, stale: t.stale, pending: false, line: t.line, ...(g?.claude ? { claude: g.claude } : {}), ...(auto ? { auto } : {}) } })
+          before = mine.map(t => { const g = generated.find(x => taskKey(x.text) === t.key), auto = autoOf(planRel, pgk, t); return { text: t.text, key: t.key, done: t.done, kind: g?.kind || 'other', generated: gen.has(t.key) || !!g, stale: t.stale, pending: false, line: t.line, ...(g?.claude ? { claude: g.claude } : {}), ...(auto ? { auto } : {}) } })
           tasks = taskCount(before)
         }
       }
     }
     const sources = [...new Set(items.map(i => i.source?.page).filter(Boolean))]
     return {
-      id: m.id, courseKey: m.courseKey, course: m.course, color: m.color, date: m.date, day: m.day, start: m.start, end: m.end, where: m.where, kind: m.kind,
+      id: m.id, courseKey: m.courseKey, course: m.course, color: m.color, date: m.date, day: m.day, start: m.start, end: m.end, where: m.where, kind: m.kind, ...(m.was ? { was: m.was } : {}),
       week: m.week, topic: m.topic, announced: m.announced || null, cancelled: m.cancelled,
       planPage: page ? planRel : null, planBlock, tasks, before,
       problems: pr && pr.counts.assigned ? { done: pr.counts.attempted, total: pr.counts.assigned, page: problemsRel } : null,
@@ -692,8 +723,8 @@ export function buildPlan(inputs) {
       const sun = addDays(w.monday, 6)
       if (w.monday > to || sun < since) continue
       const label = weekGroupLabel(w), gk = groupKey(label), rel = planPageRel(courseKey, w), page = planPages[rel]
-      const generated = withEvidence(courseKey, brain ? claudeTasks(brain, { courseKey, week: w }) : weekWorkFor(courseKey, info, w, inputs))
-      let work = generated.map(t => ({ text: t.text, key: taskKey(t.text), done: false, kind: t.kind, due: t.due || null, dueTime: t.dueTime || null, generated: true, stale: false, pending: true, ...(t.claude ? { claude: t.claude } : {}) })), planBlock = null, tasks = null
+      const generated = withEvidence(courseKey, brain ? claudeTasks(brain, { courseKey, week: w }) : weekWorkFor(courseKey, info, w, inputs), `${courseKey}|${w.label}`)
+      let work = generated.map(t => ({ text: t.text, key: taskKey(t.text), done: tickedId(`${courseKey}|${w.label}`, t), kind: t.kind, due: t.due || null, dueTime: t.dueTime || null, generated: true, stale: false, pending: true, ...(t.claude ? { claude: t.claude } : {}) })), planBlock = null, tasks = null
       if (page) {
         const bi = findPlanBlock(page.blocks, state.pages?.[rel]?.blockId)
         if (bi >= 0) {
@@ -722,7 +753,7 @@ export function buildPlan(inputs) {
     const k = `${s.courseKey}|${s.week.n}`
     const quotes = (quotesByWeek.get(k) || []).sort((a, b) => a.date.localeCompare(b.date))
     const unplaced = issues.filter(i => i.courseKey === s.courseKey && i.kind === 'unplaced' && weekFor(info(s.courseKey)?.term || 'Y', dateIn(i.text) || '')?.n === s.week.n)
-    return { path: planPageRel(s.courseKey, s.week), courseKey: s.courseKey, week: s.week, groups: s.groups.map(g => ({ label: g.label, tasks: g.tasks })), header: renderPlanHeader({ courseKey: s.courseKey, week: s.week, quotes, unplaced }), quotes, unplaced }
+    return { path: planPageRel(s.courseKey, s.week), courseKey: s.courseKey, week: s.week, groups: s.groups.map(g => ({ label: g.label, tasks: g.tasks, ...(g.aliases?.length ? { aliases: g.aliases } : {}) })), header: renderPlanHeader({ courseKey: s.courseKey, week: s.week, quotes, unplaced }), quotes, unplaced }
   })
   // deadlines: hub.deadlines (Quercus rows and the WebAssign rows problems.mjs adds), less a WebAssign set a Plan page of its
   // course has ticked (SPEC §20.69) — the task Claude put in another week names the same set, and the tick is the set done.
@@ -735,16 +766,21 @@ export function buildPlan(inputs) {
   const liveTasks = [...meetings.flatMap(m => (m.before || []).map(t => [m.courseKey, t])), ...weekWork.flatMap(w => (w.work || []).map(t => [w.courseKey, t]))].filter(([, t]) => !t.done && !t.stale)
   const taskFor = d => liveTasks.find(([ck, t]) => ck === d.courseKey && mentions(taskWords(t.text), d.set))?.[1] || null
   const deadlines = (hub?.deadlines || []).filter(d => !(d.set && tickedLines(d.courseKey).some(l => mentions(l, d.set)))).map(d => (d.set && taskFor(d) ? { ...d, title: taskWords(taskFor(d).text) } : d)).map(d => { const lp = localParts(d.due); const dueDate = d.dueDate || lp.date || null; return { ...d, dueDate, dueTime: d.dueTime !== undefined ? d.dueTime : lp.time, daysLeft: dueDate ? daysTo(dueDate, today) : d.daysLeft } })
-  // tests: the next dated grading item per course, with its window and coverage counts — and its next quiz too when the
-  // course keeps quizzes as their own component (FCS298): without it the day never knew Quiz 1 was three days away and
-  // left ~470 minutes of its preparation for the day it opened (SPEC §24.5).
+  // Claude's open tasks for a link the window does not reach yet (SPEC §20.83) — Writing assignment 1, due Dec 11 and
+  // attached to Week 13, while the plan ends Nov 11. Not rows: a task is a row once its class or week is in the window. Only
+  // his word on the hand-in it names, so its Quercus row (src/todo.js rowsFor) is at his level, with his reason and minutes.
+  const inWindow = new Set([...meetings.flatMap(m => m.before || []), ...weekWork.flatMap(w => w.work || [])].map(t => t.claude?.id).filter(Boolean))
+  // A course slate no longer has (dropped, SPEC §20.95) has none: its Plan pages are put away, so a task he ticked there would
+  // read as open.
+  const later = brain ? Object.values(brain.tasks || {}).filter(t => t && !t.withdrawn && !t.done && COURSES[t.courseKey] && !inWindow.has(t.id) && t.due && /^https?:\/\//.test(t.link || ''))
+    .map(t => ({ id: t.id, courseKey: t.courseKey, link: t.link, due: t.due, dueTime: t.dueTime || null, level: t.level || 'normal', reason: t.reason || null, graded: t.graded ?? null, minutes: t.minutes ?? null, weight: t.weight ?? null, splittable: t.splittable ?? null })) : []
+  // tests: per course, soonest first, its next test whatever its distance and every other dated one inside its horizon
+  // (src/calendar.js testsAhead, SPEC §20.100), with its window and coverage counts — and its next quiz too when the course
+  // keeps quizzes as their own component (FCS298): without it the day never knew Quiz 1 was three days away and left ~470
+  // minutes of its preparation for the day it opened (SPEC §24.5). A course can hold two: ECO227's Dec 4 make-up of Test 1
+  // and its Test 2 on Dec 8. What wants one per course takes the first of its course, the next.
   const tests = []
-  const nextsOf = courseKey => {
-    const out = [nextTest(courseKey, today)]
-    if ((COURSES[courseKey]?.grading?.components || []).some(c => c.key === 'quizzes')) { const q = nextTest(courseKey, today, { component: 'quizzes' }); if (q?.component === 'quizzes') out.push(q) }
-    return out.filter(Boolean).filter((t, i, a) => a.findIndex(x => x.date === t.date) === i).sort((a, b) => a.date.localeCompare(b.date))
-  }
-  for (const courseKey of Object.keys(COURSES)) for (const t of nextsOf(courseKey)) {
+  for (const courseKey of Object.keys(COURSES)) for (const t of testsAhead(courseKey, today)) {
     const window = coverageWindow(courseKey, t, today)
     const term = info(courseKey).term, wks = weeks(term)
     const material = new Set(), sheetWeeks = new Set(), problems = {}, tasks = {}
@@ -756,7 +792,7 @@ export function buildPlan(inputs) {
       if (pl) { const bi = findPlanBlock(pl.blocks, state.pages?.[planPageRel(courseKey, w)]?.blockId); if (bi >= 0) { const ts = planTasks(pl.blocks[bi].md); if (ts.length) tasks[w.n] = taskCount(ts) } }
     }
     const hubTest = (hub?.tests || []).find(x => x.courseKey === courseKey && x.date === t.date)
-    tests.push({ courseKey, course: codeOf(courseKey), color: info(courseKey).color || null, key: t.key, title: t.title, date: t.date, daysLeft: daysTo(t.date, today), url: hubTest?.url || null, assumed: !!t.assumed,
+    tests.push({ courseKey, course: codeOf(courseKey), color: info(courseKey).color || null, key: t.key, title: t.title, date: t.date, daysLeft: daysTo(t.date, today), horizon: t.horizon, url: hubTest?.url || null, assumed: !!t.assumed, ...(t.at ? { at: t.at } : {}),
       window: window ? { label: window.label, weeks: window.weeks, from: window.from, to: window.to, source: window.source, assumed: window.assumed } : null,
       coverage: coverageCounts({ window, today, material, sheets: sheetWeeks, problems, tasks, term }) })
   }
@@ -768,7 +804,8 @@ export function buildPlan(inputs) {
     const ev = []
     meetings.forEach(m => { if (m.date === d) ev.push({ type: 'meeting', ref: m.id, at: m.announced?.start || m.start }) })
     deadlines.forEach((x, j) => { if (x.dueDate === d) ev.push({ type: 'due', ref: j, at: x.confirmed === false ? null : x.dueTime || null }) })
-    tests.forEach(t => { if (t.date === d) ev.push({ type: 'test', ref: t.key, courseKey: t.courseKey, at: meetings.find(m => m.courseKey === t.courseKey && m.date === d)?.start || null }) })
+    // a test's own slot first (terms.mjs `at`: ECO227's make-up on a Friday, a day it has no class), else its day's class (SPEC §20.86)
+    tests.forEach(t => { if (t.date === d) ev.push({ type: 'test', ref: t.key, courseKey: t.courseKey, at: t.at?.start || meetings.find(m => m.courseKey === t.courseKey && m.date === d)?.start || null }) })
     cal.forEach((c, j) => { if (c.date === d) ev.push({ type: 'calendar', ref: j, at: c.start }) })
     ev.sort((a, b) => (a.at || '00:00').localeCompare(b.at || '00:00') || a.type.localeCompare(b.type))
     daysOut.push({ date: d, weekday: weekdayOf(d), rel: relDay(d, today), events: ev })
@@ -777,7 +814,7 @@ export function buildPlan(inputs) {
   const tasksAll = meetings.reduce((a, m) => ({ done: a.done + (m.tasks?.done || 0), total: a.total + (m.tasks?.total || 0) }), { done: 0, total: 0 })
   // what Claude could not decide alone and asked the student (SPEC §20.37): the open ones, oldest first
   const questions = brain ? Object.values(brain.questions || {}).filter(q => q && !q.answered).sort((a, b) => String(a.at).localeCompare(String(b.at))) : []
-  const plan = { version: 1, updatedAt: null, today, since, from, to, days: daysOut, meetings, weeks: weekWork, deadlines, tests, calendar: cal, issues, brain: !!brain, questions, pages, summary: { meetings: meetings.length, tasks: tasksAll, pages: pages.length, issues: issues.length, written: 0 } }
+  const plan = { version: 1, updatedAt: null, today, since, from, to, days: daysOut, meetings, weeks: weekWork, deadlines, later, tests, calendar: cal, issues, brain: !!brain, questions, pages, summary: { meetings: meetings.length, tasks: tasksAll, pages: pages.length, issues: issues.length, written: 0 } }
   return { plan, pageSpecs }
 }
 

@@ -5,7 +5,8 @@ import { startWork, kindOfRow, DEFAULT_MINUTES } from '../work.js'
 import { THIS as ED } from '../edition.js'
 import { Flags } from './Flags.jsx'
 import { weekdayOf, shortIso, relDay } from '../plan.js'
-import { plainTask, prepRow } from '../todo.js'
+import { plainTask, prepRow, claudeOf } from '../todo.js'
+import { torontoToday } from '../toronto.js'
 import '../styles/timetable.css'
 
 // One thing to do, on its own, over whatever you were looking at (SPEC §20.19). Clicking a task anywhere in the
@@ -66,7 +67,7 @@ export default function TaskSheet({ item, onClose, onOpen, onToggle, onDelete })
 function Estimate({ item }) {
   const [own, setOwn] = useState(undefined)
   useEffect(() => { let live = true; api.estimates().then(e => { if (live) setOwn(e.rows?.[item.id]?.minutes ?? null) }).catch(() => { if (live) setOwn(null) }); return () => { live = false } }, [item.id])
-  const claude = Number.isFinite(item.task?.claude?.minutes) && item.task.claude.minutes > 0 ? item.task.claude.minutes : null
+  const claude = claudeOf(item)?.minutes > 0 ? claudeOf(item).minutes : null
   const usual = DEFAULT_MINUTES[kindOfRow(item)] ?? 45
   const shown = own ?? claude ?? usual
   const source = own != null ? 'yours' : claude ? 'Claude’s estimate' : `the usual for ${kindOfRow(item) === 'mine' ? 'a task of yours' : kindOfRow(item)}`
@@ -95,7 +96,7 @@ function Estimate({ item }) {
 // sheet, on To do, on Today and on the course screen, and decides *there* whether it has anything to open.
 // `ctx` is what resolve.js needs: { titles, links, general, courseUrl }.
 export const taskItem = (t, m, ctx, today, isNext = false) => {
-  const day = today || new Date().toLocaleDateString('en-CA')
+  const day = today || torontoToday()
   const r = prepRow(t, m, ctx || {}, day, isNext)
   return { ...r, when: `before the ${String(m.kind).toLowerCase()} · ${weekdayOf(m.date)} ${shortIso(m.date)} · ${relDay(m.date, day)}` }
 }

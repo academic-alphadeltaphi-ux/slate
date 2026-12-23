@@ -4,10 +4,11 @@ import { Icon } from './Icons.jsx'
 import { Flags } from './Flags.jsx'
 import { Ring } from './Viz.jsx'
 import TaskSheet from './TaskSheet.jsx'
-import { rowsFor, isOpen, dayLabel } from '../todo.js'
+import { rowsFor, isOpen, dayLabel, onPage } from '../todo.js'
+import { useTicked, tickAny } from './Tick.jsx'
 import { usePlan, toggleTask, courseColor, todayIso, nowHM } from './plan/PlanBits.jsx'
 import { daysTo } from '../plan.js'
-import { useMyTasks, AddTask, toggleMyTask, removeMyTask } from './MyTasks.jsx'
+import { useMyTasks, AddTask, removeMyTask } from './MyTasks.jsx'
 import HowLong from './HowLong.jsx'
 import { startWork } from '../work.js'
 import { THIS as ED } from '../edition.js'
@@ -23,7 +24,8 @@ import '../styles/todo.css'
 // The rows themselves are src/todo.js, shared with Home and the course screen (SPEC §20.24).
 // props: { onOpen(path), onOpenCourse(key), day (an ISO day the list is narrowed to, from the week's load strip on Home — SPEC §20.63), onDay(iso|null) }
 const TEST_HORIZON = 14   // a test 54 days away is not something to do today — the course screen counts it down
-const tickable = r => r.type === 'prep' || r.type === 'mine' || r.type === 'week'
+// Every row ticks (SPEC §20.74): a test sat, a hand-in done on paper, a task whose Plan page is not written yet.
+const tickable = r => !!r?.canTick
 
 export default function Todo({ onOpen, onOpenCourse, day = null, course = null, onDay = null }) {
   const { plan, error, fresh, busy, refresh, rebuild, patch } = usePlan({ refresh: true })
@@ -75,21 +77,24 @@ export default function Todo({ onOpen, onOpenCourse, day = null, course = null, 
   const tickRow = async r => {
     const wasOpen = !r.done
     let ticked = false
-    if (r.type === 'prep' || r.type === 'week') ticked = await toggle(r.meeting, r.task)
-    else if (r.type === 'mine') { try { ticked = await toggleMyTask(r.raw); mine.reload() } catch { } }
-    else return
-    // Only after a tick that took: a failed one changed nothing, and the session it would log would be false.
-    if (ticked && wasOpen && ED.work !== false) { const w = await api.workStatus().catch(() => null); if (!(w?.running && w.running.rowId === r.id)) setAsk(r) }
+    // A box on a Plan page is flipped on the screen first; everything else through tickAny, which keeps it in the file.
+    if (onPage(r)) ticked = await toggle(r.meeting, r.task)
+    if (!ticked) { ticked = await tickAny(r); if (r.type === 'mine') mine.reload() }
+    if (!ticked) { setErr('That tick could not be saved — try again in a moment.'); return }
+    // Only after a tick that took: a failed one changed nothing, and the session it would log would be false. A test is
+    // sat, not worked on: it asks nothing.
+    if (wasOpen && r.type !== 'sit' && ED.work !== false) { const w = await api.workStatus().catch(() => null); if (!(w?.running && w.running.rowId === r.id)) setAsk(r) }
   }
   // The server's own word when the timer cannot start ("already working on … — stop it first"), where he can read it.
   const startRow = async r => { try { setErr(null); await startWork(r) } catch (e) { setErr(`Could not start the timer: ${e.data?.error || e.message}`) } }
   const removeRow = async r => { try { await removeMyTask(r.raw); mine.reload() } catch { } }
 
+  const ticked = useTicked()
   const rows = useMemo(() => rowsFor({
     plan, hub, tests: plan?.tests || [], today, now: clock.now, testHorizon: TEST_HORIZON,
     ctxFor: key => ({ ...(ctx[key] || {}), titles, color: courseColor(plan, key) }),
-    mine: mine.tasks, courses: hub?.courses || [], past: showDone ? 'all' : 'open',
-  }).map(r => (r.color || !r.courseKey ? r : { ...r, color: courseColor(plan, r.courseKey) })), [plan, hub, ctx, titles, today, clock.now, mine.tasks, showDone])
+    mine: mine.tasks, courses: hub?.courses || [], past: showDone ? 'all' : 'open', ticked,
+  }).map(r => (r.color || !r.courseKey ? r : { ...r, color: courseColor(plan, r.courseKey) })), [plan, hub, ctx, titles, today, clock.now, mine.tasks, showDone, ticked])
 
   const courses = [...new Map(rows.filter(r => r.courseKey).map(r => [r.courseKey, { key: r.courseKey, code: r.course, color: r.color }])).values()]
   const shown = rows.filter(r => (only === 'all' || r.courseKey === only) && (showDone || !r.done) && (nature === 'all' || r.nature === nature) && (!day || r.by === day))
@@ -183,8 +188,8 @@ function TodoRow({ r, inNext, onOpen, onOpenCourse, onToggle, onExpand, onStart 
   return (
     <li className={'todo-row t-' + r.type + ' p-' + (r.priority?.level || 'normal') + (r.done ? ' done' : '') + (r.overdue ? ' late' : '')} style={{ '--c': r.color || 'var(--muted-2)' }}>
       {tickable(r)
-        ? <button className={'todo-tick' + (r.done ? ' on' : '')} onClick={onToggle} title={r.done ? 'Not done after all' : 'Mark it done'}><Icon.check width="13" height="13" /></button>
-        : <span className="todo-ic" title={r.type === 'sit' ? 'A test' : r.type === 'in-class' ? 'Happens in the class' : undefined}>{r.type === 'sit' ? <Icon.board width="14" height="14" /> : r.type === 'in-class' ? <Icon.calendar width="14" height="14" /> : <Icon.checklist width="14" height="14" />}</span>}
+        ? <button className={'todo-tick' + (r.done ? ' on' : '')} onClick={onToggle} title={r.done ? 'Not done after all' : r.type === 'sit' ? 'Sat it — tick it off' : 'Mark it done'}><Icon.check width="13" height="13" /></button>
+        : <span className="todo-ic"><Icon.checklist width="14" height="14" /></span>}
       <span className="todo-row-course">{r.courseKey ? <button className="tag" onClick={() => onOpenCourse(r.courseKey)} title={`Open ${r.course}`}>{r.course}</button> : <span className="todo-row-yours">yours</span>}</span>
       <button className="todo-row-main" onClick={onExpand} title="Open it on its own">
         <span className="todo-row-title">{r.title}</span>
@@ -193,7 +198,7 @@ function TodoRow({ r, inNext, onOpen, onOpenCourse, onToggle, onExpand, onStart 
       <span className="todo-row-flags"><Flags r={r} importantToo={!inNext} /></span>
       <span className={'todo-row-due' + (urgent ? ' urgent' : '')} title={r.deadline?.day || undefined}>{due}</span>
       <span className="todo-row-act">
-        {onStart && tickable(r) && !r.inClass && <button className="icon-btn todo-start" onClick={onStart} title="Start the timer on it"><Icon.clock width="14" height="14" /></button>}
+        {onStart && tickable(r) && !r.inClass && r.type !== 'sit' && <button className="icon-btn todo-start" onClick={onStart} title="Start the timer on it"><Icon.clock width="14" height="14" /></button>}
         {r.action && !r.inClass && !r.notOpen
           ? <button className="btn small todo-do" onClick={go}>{r.action.label}{r.action.url ? <Icon.external width="11" height="11" /> : null}</button>
           : null}

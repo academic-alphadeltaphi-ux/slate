@@ -9,7 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { WIN, LOCAL_APP, powershell } from './platform.mjs'
+import { WIN, LOCAL_APP, PLATFORM, powershell } from './platform.mjs'
 import { fetchSafe } from './net.mjs'
 
 export const SERVICE = process.env.SLATE_KEYCHAIN_SERVICE || 'slate-quercus'
@@ -47,7 +47,23 @@ export function quercusAuth() {
   return null
 }
 export const NO_TOKEN = 'No Quercus access key is stored on this computer. Setup stores one (`node scripts/setup.mjs token`): q.utoronto.ca → Account → Settings → + New Access Token, Expires set to the latest date it allows.'
-export function requireQuercusAuth() { const a = quercusAuth(); if (!a) throw new Error(NO_TOKEN); return a }
+// The same error, naming every place quercusAuth() looked and what it found there (SPEC §20.87) — on the server the key
+// comes from a root-only env file that the wrapper names in SLATE_ENV_FILE, and "not on this computer" sent nobody there.
+// `fsx`, `env` and `platform` are for the test.
+export function noTokenMessage({ env = process.env, platform = PLATFORM, fsx = fs } = {}) {
+  const where = []
+  const file = env.SLATE_ENV_FILE
+  const fileState = !file ? null : !fsx.existsSync(file) ? 'missing' : (() => { try { fsx.accessSync(file, fs.constants.R_OK); return 'readable, but it sets no CANVAS_API_TOKEN' } catch { return 'not readable by this user (systemd reads it as root through EnvironmentFile=; started by hand, use sudo or export the variable)' } })()
+  where.push(`CANVAS_API_TOKEN in the environment: not set${file ? ` (env file ${file}: ${fileState})` : ''}`)
+  if (platform === 'win32') where.push(`the DPAPI file ${dpapiFile()}: none`)
+  else if (platform === 'darwin') where.push(`the macOS keychain, service "${SERVICE}": none`)
+  else where.push(`the macOS keychain: not on ${platform}`)
+  where.push(`the Claude desktop config ${desktopConfig()}: ${fsx.existsSync(desktopConfig()) ? 'no canvas entry with CANVAS_API_TOKEN' : 'missing'}`)
+  const store = platform === 'darwin' || platform === 'win32' ? 'Setup stores one (`node scripts/setup.mjs token`)'
+    : `On this server it goes in ${file || 'the env file the wrapper reads (/etc/slate/morning.env)'}, as CANVAS_API_TOKEN=<key>, mode 0600, owned by root`
+  return `No Quercus access key found. Looked in: ${where.join('; ')}. ${store}: q.utoronto.ca → Account → Settings → + New Access Token, Expires set to the latest date it allows.`
+}
+export function requireQuercusAuth() { const a = quercusAuth(); if (!a) throw new Error(noTokenMessage()); return a }
 // A quick check that a key works: → { ok, name, id } or { ok: false, status }.
 export async function probeToken(token, api = DEFAULT_API) {
   const r = await fetchSafe(api + '/users/self', { headers: { Authorization: 'Bearer ' + token } }).catch(() => null)

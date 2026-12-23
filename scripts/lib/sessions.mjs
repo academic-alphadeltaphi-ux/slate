@@ -24,7 +24,8 @@ export const SHEETS_DIR = 'Study sheets'          // slate's output inside the D
 // A skill's scratch folder beside what it hands in: the webassign skill writes `<Set> — answers (…).md` and keeps its
 // screenshots, crops and measuring scripts in `<Set> — work/`. Walking into it sent 39 of those to the inbox as pages,
 // each for Claude to ignore by hand (2026-09-25). A dash with a space before it, so `Homework/` is still a folder.
-export const isScratchDir = name => /\s[—–-]\s*work$/i.test(name)
+// `Claude work/` is where Claude puts what it makes in a course folder: drafts and frames, never the course's (SPEC §20.135).
+export const isScratchDir = name => /\s[—–-]\s*work$/i.test(name) || /^claude work$/i.test(name)
 const AUDIO_RE = /\.(m4a|mp3|wav|aac|ogg|flac|aiff|caf|mp4|mov|webm)$/i
 // What counts as material for a sheet: the documents themselves, never the caches slate writes
 // beside them.
@@ -34,7 +35,8 @@ const SESSION_RE = /^Session\s+(\d+)\s+(\d{2}):(\d{2}):(\d{4})$/
 
 const ls = async d => fs.readdir(d, { withFileTypes: true }).catch(() => [])
 const filesIn = async d => (await ls(d)).filter(e => e.isFile() && !e.name.startsWith('.')).map(e => path.join(d, e.name))
-export const deskDir = course => path.join(os.homedir(), 'Desktop', course)
+// SLATE_DESKTOP_DIR: a shadow morning's copy of the Desktop folders (SPEC §20.87); unset, the real ~/Desktop.
+export const deskDir = course => path.join(process.env.SLATE_DESKTOP_DIR || path.join(os.homedir(), 'Desktop'), course)
 export { notesRoot }
 
 const asIso = (y, mo, d) => (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) ? `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}` : null

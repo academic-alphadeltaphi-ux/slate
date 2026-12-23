@@ -27,11 +27,12 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const ROOT = notesRoot(process.argv)
 process.env.SLATE_ROOT = ROOT           // before anything imports server/fs.js, which fixes its ROOT at import time
 const { THIS, editionOf } = await import('../src/edition.js')
-const { COURSES, todayIso, localStamp, isClassDay, weekFor } = await import('./lib/terms.mjs')
+const { COURSES, todayIso, localStamp, isClassDay, weekFor, whereOn } = await import('./lib/terms.mjs')
 const { readSettings, readBrain } = await import('./lib/brain.mjs')
 const { readJson, writeAtomic } = await import('./lib/problems.mjs')
 const { courseBriefs, linkGate } = await import('./lib/brief.mjs')
-const { meetingId } = await import('../src/calendar.js')
+const { CHECK_WORDS } = await import('./lib/winter-course-file.mjs')
+const { meetingId, addDays } = await import('../src/calendar.js')
 const { hasDevTools } = await import('../server/devtools.js')
 
 const args = process.argv.slice(2), opt = (k, d) => (args.includes(k) ? args[args.indexOf(k) + 1] : d)
@@ -69,8 +70,8 @@ const emit = (s, code = 0) => { process.stdout.write(s + '\n', () => process.exi
 const finish = obj => emit(JSON.stringify(obj), obj.ok === false && obj.reason !== 'not-due' ? 1 : 0)
 
 // ---- helpers ------------------------------------------------------------------------------------------------------
-const node = (script, a = [], { timeout = 600_000 } = {}) => new Promise(resolve => {
-  execFile(process.execPath, [path.join(REPO, 'scripts', script), ...a], { cwd: REPO, env: ENV, timeout, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
+const node = (script, a = [], { timeout = 600_000, env = {} } = {}) => new Promise(resolve => {
+  execFile(process.execPath, [path.join(REPO, 'scripts', script), ...a], { cwd: REPO, env: { ...ENV, ...env }, timeout, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout, stderr) => {
     let last = null; try { last = JSON.parse(String(stdout || '').trim().split('\n').pop()) } catch { }
     resolve({ ok: !err, code: err?.code ?? 0, killed: !!err?.killed, stdout: String(stdout || ''), stderr: String(stderr || ''), last })
   })
@@ -183,6 +184,23 @@ async function due(kind) {
   return { due: age >= need, since: hours(age), last }
 }
 
+// The winter's week folders on the calendar (SPEC §21.18). The update and the carry-over did it; a page that was open then
+// is taken here, before the fetch files anything. Nothing to do is the ordinary answer, and a failure never holds a morning.
+// → the record's list of week numbers in courses.json still to compare with the outlines, or null
+const WINTER = path.join(HUB, '_winter-weeks.json')
+async function winterWeeks() {
+  const r = await node('winter-weeks.mjs', ['--json'], { timeout: 600_000 })
+  if (r.last?.changed) say(`The winter weeks were renumbered: Week numbers count from ${(await readJson(WINTER, {})).starts || 'January 11'} now.`)
+  const rec = await readJson(WINTER, null)
+  // a renumbering the update could not finish never got as far as its list: every winter number is to be looked at
+  if (rec && r.last?.changed && !('check' in rec)) { rec.check = ['every winter week number in courses.json: the weeks a syllabus names, and the weeks a winter test covers']; rec.words = CHECK_WORDS; await writeAtomic(WINTER, JSON.stringify(rec, null, 2) + '\n') }
+  return rec?.check?.length ? { check: rec.check, note: rec.words || null } : null
+}
+
+const later = l => (l?.videosLater ? `; ${l.videosLater} lecture video(s) still to come, a few with each check` : '')
+// How long a fetch may take, and how much of it the videos: a term of lecture videos is 4.6 GB and comes over several checks. The
+// first one, at setup, brings everything else before any video, in the ten minutes the guide gives that step (SPEC §21.18).
+const FIRST = FROM === 'setup', FETCH = { timeout: FIRST ? 540_000 : 240_000, env: { SLATE_VIDEO_MS: process.env.SLATE_VIDEO_MS || (FIRST ? '0' : '75000') } }
 // Why the fetch failed, in the note's words — the same for `morning` and `fetch`. The stall of lib/net.mjs ("no data for
 // 60 s from …") is the network too, and a sync the four-minute timeout stopped was waiting on one: it used to end on "The
 // Quercus fetch failed: <whatever line came last>" (review 2026-09-29). → { reason, note, done } (done: brain.mjs's note)
@@ -191,7 +209,7 @@ function fetchFailure(f) {
   if (f.last?.reason === 'busy') return { reason: 'busy', note: 'Another Quercus check was already running, so this one stopped without changing anything; what it fetches shows when it finishes.', done: 'another sync was running' }
   if (/could not be reached|no data for \d+ s\b/i.test(out)) return { reason: 'network', note: 'Quercus could not be reached — no wifi? Nothing was changed; the next run will try again.', done: 'Quercus unreachable' }
   if (/401|Expired access token|No Quercus access key/i.test(out)) return { reason: 'token', note: 'Quercus refused the access key. Make a new one at q.utoronto.ca → Account → Settings → + New Access Token (Expires: the latest date it allows) and store it with `node scripts/setup.mjs token <key>`.', done: 'token refused' }
-  if (f.killed) return { reason: 'network', note: 'The Quercus fetch ran past four minutes and was stopped — a slow or half-up network? What it had fetched is kept; the next run carries on.', done: 'fetch timed out' }
+  if (f.killed) return { reason: 'network', note: `The Quercus fetch ran past ${FIRST ? 'nine' : 'four'} minutes and was stopped — a slow or half-up network? What it had fetched is kept; the next run carries on.`, done: 'fetch timed out' }
   return { reason: 'fetch', note: `The Quercus fetch failed: ${(f.stderr || f.stdout).trim().split('\n').pop()}`, done: 'fetch failed' }
 }
 
@@ -216,8 +234,9 @@ async function morning() {
   try {
     await node('brain.mjs', ['run', 'start', '--note', `morning (${FROM}, light)`])
     // 1. the fetch (code, no Claude)
+    await winterWeeks()
     say('Fetching Quercus…')
-    const f = await node('quercus-sync.mjs', ['--json'], { timeout: 240_000 })
+    const f = await node('quercus-sync.mjs', ['--json'], FETCH)
     rec.fetched = f.last || null
     if (!f.ok) {
       const { reason, note, done } = fetchFailure(f)
@@ -226,12 +245,14 @@ async function morning() {
       notify(note); await dropLock()
       return finish({ ok: false, kind: 'morning', reason, note })
     }
-    say(`Fetched: ${f.last ? `${f.last.newFiles ?? 0} file(s), ${f.last.newAnnouncements ?? 0} announcement(s), ${f.last.newPages ?? 0} page(s), ${f.last.waiting ?? 0} waiting` : 'done'}`)
+    say(`Fetched: ${f.last ? `${f.last.newFiles ?? 0} file(s), ${f.last.newAnnouncements ?? 0} announcement(s), ${f.last.newPages ?? 0} page(s), ${f.last.waiting ?? 0} waiting${later(f.last)}` : 'done'}`)
     // 2. the words to read: the week's textbook pages where a notebook holds its book, PDF text always; transcripts only
     // where the transcriber is installed
     rec.steps.textbook = (await node('textbook.mjs', ['--json'], { timeout: 600_000 })).ok
     rec.steps.pdfText = (await node('pdf-text.mjs', ['--json'], { timeout: 600_000 })).ok
     if (!WIN && fs.existsSync(path.join(os.homedir(), '.local', 'bin', 'parakeet-mlx'))) { say('Transcribing recordings…'); rec.steps.transcribe = (await node('transcribe.mjs', [], { timeout: 45 * 60_000 })).ok }
+    // his Latent sessions, off the History cards he screenshotted (SPEC §20.81): the student's edition, on a Mac
+    if (!WIN && ED.studyTime !== false && process.platform === 'darwin') rec.steps.studyTime = (await node('study-time.mjs', ['pickup', '--json'], { timeout: 600_000 })).ok
     // 3. the briefs, and one short session per course
     const only = opt('--courses') ? new Set(opt('--courses').split(',').map(s => s.trim())) : null
     const briefs = (await courseBriefs(ROOT)).filter(b => !only || only.has(b.course.key) || only.has(b.course.code))
@@ -305,8 +326,9 @@ async function fetchPhase() {
   const record = async (patch = {}) => { Object.assign(rec, patch); await saveRun(rec) }
   try {
     await node('brain.mjs', ['run', 'start', '--note', `morning (${FROM}, app)`])
+    const winter = await winterWeeks()
     say('Fetching Quercus…')
-    const f = await node('quercus-sync.mjs', ['--json'], { timeout: 240_000 })
+    const f = await node('quercus-sync.mjs', ['--json'], FETCH)
     rec.fetched = f.last || null
     if (!f.ok) {
       const { reason, note, done } = fetchFailure(f)
@@ -315,17 +337,19 @@ async function fetchPhase() {
       notify(note); await dropLock()
       return finish({ ok: false, kind: 'fetch', reason, note })
     }
-    say(`Fetched: ${f.last ? `${f.last.newFiles ?? 0} file(s), ${f.last.newAnnouncements ?? 0} announcement(s), ${f.last.newPages ?? 0} page(s)` : 'done'}`)
+    say(`Fetched: ${f.last ? `${f.last.newFiles ?? 0} file(s), ${f.last.newAnnouncements ?? 0} announcement(s), ${f.last.newPages ?? 0} page(s)${later(f.last)}` : 'done'}`)
     rec.steps.textbook = (await node('textbook.mjs', ['--json'], { timeout: 600_000 })).ok
     rec.steps.pdfText = (await node('pdf-text.mjs', ['--json'], { timeout: 600_000 })).ok
     if (!WIN && fs.existsSync(path.join(os.homedir(), '.local', 'bin', 'parakeet-mlx'))) { say('Transcribing recordings…'); rec.steps.transcribe = (await node('transcribe.mjs', [], { timeout: 45 * 60_000 })).ok }
+    // his Latent sessions, off the History cards he screenshotted (SPEC §20.81): the student's edition, on a Mac
+    if (!WIN && ED.studyTime !== false && process.platform === 'darwin') rec.steps.studyTime = (await node('study-time.mjs', ['pickup', '--json'], { timeout: 600_000 })).ok
     const briefs = await courseBriefs(ROOT)
     rec.courses = briefs.map(b => ({ key: b.course.key, code: b.course.code, waiting: b.waiting.length, reviews: b.reviews.length, why: b.why || null }))
     await record({})
     say(`${briefs.length} course(s) with something to decide: ${rec.courses.map(c => `${c.code} (${c.waiting} waiting, ${c.reviews} to read)`).join(', ') || 'none'}`)
     say(`Next: for each, node scripts/run.mjs brief <CODE>, decide it by scripts/light-prompt.md with node scripts/brain.mjs …, then ${CLOSE}`)
     await dropLock()   // the open record holds the morning from here (deciding, above), not this exiting process
-    return finish({ ok: true, kind: 'fetch', ran: true, run: rec.id, fetched: rec.fetched, courses: rec.courses, note: `${briefs.length} course(s) to decide` })
+    return finish({ ok: true, kind: 'fetch', ran: true, run: rec.id, fetched: rec.fetched, courses: rec.courses, ...(winter ? { winter } : {}), note: `${briefs.length} course(s) to decide` })
   } catch (e) {
     await node('brain.mjs', ['run', 'done', '--note', 'failed: ' + e.message]).catch(() => { })
     delete rec.phase; await record({ ok: false, reason: 'error', note: e.message, endedAt: localStamp() }).catch(() => { })
@@ -388,14 +412,23 @@ async function morningNote({ fetched, totals, waiting, briefs, stopped, cost, ti
   const fresh = ['newFiles', 'newAnnouncements', 'newPages'].map(k => Number(f[k] || 0))
   lines.push(fresh.some(Boolean) ? `New from Quercus: ${fresh[0]} file(s), ${fresh[1]} announcement(s), ${fresh[2]} page(s). Claude placed ${totals.placed}, linked ${totals.linked}, wrote ${totals.tasks} task(s); ${waiting} still waiting.` : `Nothing new on Quercus since the last check${waiting ? `; ${waiting} thing(s) still waiting to be filed` : ''}.`)
   if (stopped) lines.push(`Stopped: ${stopped.note}`)
+  const winter = await readJson(WINTER, null)   // said once, on the first note after it happened (SPEC §21.18)
+  if (winter && winter.told === false) {
+    lines.push(`Winter classes start on ${nice(winter.starts + 'T12:00:00')}: the winter weeks are renumbered from there, and every page moved with its date.${winter.kept?.length ? ` Two pages had one name in ${winter.kept.length} place(s); both are kept: ${winter.kept.slice(0, 2).map(([, t]) => `[[${t.replace(/\.md$/, '')}]]`).join(', ')}${winter.kept.length > 2 ? ' …' : ''}.` : ''}`)
+    await writeAtomic(WINTER, JSON.stringify({ ...winter, told: true }, null, 2) + '\n')
+  }
   if (unlinked.length) lines.push(`Without a link: ${unlinked.length} to-do(s) Claude wrote — ${unlinked.slice(0, 2).map(u => `${u.course} ${u.what}`).join(' · ')}${unlinked.length > 2 ? ' …' : ''}.`)
   const todays = []
   // a class Claude cancelled (brain.mjs class, keyed by the meeting's id) is said to be cancelled, not listed as on
-  // a class day of this course's own term: a Winter course has no class in the October note (weekFor is null outside it)
-  for (const [key, c] of Object.entries(COURSES)) if (isClassDay(today) && weekFor(c.term, today)) for (const m of c.meetings || []) if (m.day === ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(today + 'T12:00:00').getDay()]) todays.push(brain.classes?.[meetingId(key, today, m.kind)]?.cancel ? `${c.code} ${m.kind.toLowerCase()} cancelled` : `${c.code} ${m.kind.toLowerCase()} ${m.start}–${m.end}${m.where ? ` (${m.where})` : ''}`)
+  // a class day of this course's own term: a Winter course has no class in the October note (weekFor is null outside it);
+  // one Claude says is another kind that day, or in another room, is said as that (SPEC §20.93)
+  for (const [key, c] of Object.entries(COURSES)) if (isClassDay(today) && weekFor(c.term, today)) for (const m of c.meetings || []) if (m.day === ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][new Date(today + 'T12:00:00').getDay()]) {
+    const ov = brain.classes?.[meetingId(key, today, m.kind)], kind = (ov?.as || m.kind).toLowerCase(), room = ov?.where || whereOn(m, today)
+    todays.push(ov?.cancel ? `${c.code} ${kind} cancelled` : `${c.code} ${kind} ${m.start}–${m.end}${room ? ` (${room})` : ''}`)
+  }
   lines.push(todays.length ? `Today: ${todays.join(' · ')}.` : 'Today: no classes.')
   if (ticked.length) lines.push(`Ticked for you: ${ticked.slice(0, 3).map(t => `${t.course} ${t.task} (${t.why})`).join(' · ')}${ticked.length > 3 ? ` and ${ticked.length - 3} more` : ''}.`)
-  const week = new Date(today + 'T12:00:00'); week.setDate(week.getDate() + 7); const until = week.toISOString().slice(0, 10)
+  const until = addDays(today, 7)   // day arithmetic, never toISOString() of a local Date: that is the UTC date
   const soon = Object.values(brain.tasks || {}).filter(t => t && !t.withdrawn && !t.done && (t.due || t.attach?.class?.date) && (t.due || t.attach.class.date) >= today && (t.due || t.attach.class.date) <= until && ['crucial', 'important'].includes(t.level))
     .sort((a, b) => (a.due || a.attach.class.date).localeCompare(b.due || b.attach.class.date)).slice(0, 4)
   for (const t of soon) lines.push(`${t.level === 'crucial' ? '!!' : '!'} ${COURSES[t.courseKey]?.code || t.courseKey}: ${t.what} — ${(t.due || t.attach.class.date).slice(5)}`)

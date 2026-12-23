@@ -14,7 +14,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { COURSES, todayIso } from './lib/terms.mjs'
 import { notesRoot } from './lib/root.mjs'
-import { assignedFor, applyToPage, addRows, summarize, PROBLEMS_JSON, writeAtomic, readJson } from './lib/problems.mjs'
+import { assignedFor, applyToPage, addRows, summarize, webassignDone, PROBLEMS_JSON, writeAtomic, readJson } from './lib/problems.mjs'
 import { guardFlags } from './lib/argv.mjs'
 import { acquireLock } from './lib/brain.mjs'
 
@@ -74,7 +74,13 @@ await release?.()
 // The last line: what the Claude pass and the refresh route read.
 const unattemptedThisWeek = {}
 for (const u of summary.upcoming) { const open = u.counts.assigned - u.counts.attempted; if (open > 0) unattemptedThisWeek[u.course] = (unattemptedThisWeek[u.course] || 0) + open }
-const webassignDue = Object.values(summary.courses).flatMap(c => (c.webassign?.sets || []).filter(s => !s.attempted && s.posts <= TODAY && TODAY <= s.due).map(s => ({ set: s.set, due: s.due, confirmed: s.confirmed })))
+// A set is due until its Problems row or a Plan task naming it is ticked: the same test as the hub's deadline rows (SPEC §20.115).
+const webassignDue = []
+for (const [courseKey, c] of Object.entries(summary.courses)) {
+  const live = (c.webassign?.sets || []).filter(s => s.posts <= TODAY && TODAY <= s.due); if (!live.length) continue
+  const done = await webassignDone(courseKey, ROOT)
+  webassignDue.push(...live.filter(s => !done(s.set)).map(s => ({ set: s.set, due: s.due, confirmed: s.confirmed })))
+}
 const out = { pages: Object.keys(summary.pages).length, touched: pagesTouched, created, merged, rowsAdded, issues: summary.issues.length, unattemptedThisWeek, webassignDue, dry: DRY }
 if (JSON_OUT) console.log(JSON.stringify(out))
 else console.log(`Problems: ${out.pages} page(s) known, ${pagesTouched} written, ${rowsAdded} row(s) added${summary.issues.length ? `, ${summary.issues.length} issue(s)` : ''}${DRY ? ' (dry run, nothing written)' : ''}.`)

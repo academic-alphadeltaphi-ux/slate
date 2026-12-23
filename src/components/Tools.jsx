@@ -16,6 +16,9 @@ const keep = e => e.preventDefault()
 // Declared outside the component so React keeps the buttons mounted across renders.
 const T = ({ on, title, onClick, disabled, children, cls = '' }) => <button type="button" className={cls + (on ? ' on' : '')} title={title} disabled={disabled} onMouseDown={keep} onClick={onClick}>{children}</button>
 const sizeDot = (px, max) => Math.max(4, Math.min(18, Math.round(4 + (14 * px) / max)))
+// The Shapes tool (SPEC §20.82), the student's copy only: drag a line, an arrow, a box or an ellipse, in the pen's colours and sizes.
+const SHAPE_TOOL = THIS.key === 'full'
+const SHAPE_KINDS = [['line', 'Line', 'shapeLine'], ['arrow', 'Arrow', 'shapeArrow'], ['rect', 'Rectangle', 'shapeRect'], ['ellipse', 'Ellipse', 'shapeEllipse']]
 // What the microphone is doing, in the words that tell you whether to keep talking.
 const DICT_SAY = {
   listening: 'Listening — speak, and each phrase lands where the cursor is.',
@@ -107,7 +110,8 @@ export default function Tools({ tool, setTool, zoom, setZoom, canUndo, canRedo, 
           <div className="seg">
             <T on={tool.mode === 'select'} title="Select and type (V)" onClick={() => pick('select')}><Icon.cursor /></T>
             <T on={tool.mode === 'pen'} title="Pen (P)" onClick={() => pick('pen')}><Icon.pen /></T>
-            <T on={tool.mode === 'highlighter'} title="Highlighter (H)" onClick={() => pick('highlighter')}><Icon.highlighter /></T>
+            <T on={tool.mode === 'highlighter'} title={SHAPE_TOOL ? 'Highlighter (H) — hold the pen still at the end for a straight bar' : 'Highlighter (H)'} onClick={() => pick('highlighter')}><Icon.highlighter /></T>
+            {SHAPE_TOOL && <T on={tool.mode === 'shape'} title="Shapes: drag a line, arrow, rectangle or ellipse — Shift for 45°, a square or a circle (S)" onClick={() => pick('shape')}><Icon.shapes /></T>}
             <T on={tool.mode === 'eraser'} title="Eraser (E)" onClick={() => pick('eraser')}><Icon.eraser /></T>
             <T on={tool.mode === 'lasso'} title="Lasso: circle handwriting to move, resize, recolour or delete it (L)" onClick={() => pick('lasso')}><Icon.lasso /></T>
             <T on={tool.mode === 'clip'} title="Clip: drag a rectangle over a PDF page or an image to copy that part beside it (C)" onClick={() => pick('clip')}><Icon.crop /></T>
@@ -153,6 +157,10 @@ export default function Tools({ tool, setTool, zoom, setZoom, canUndo, canRedo, 
             </>
           ) : (
             <>
+              {tool.mode === 'shape' && (<>
+                <div className="seg">{SHAPE_KINDS.map(([k, label, icon]) => { const Ic = Icon[icon]; return <T key={k} on={tool.shape === k} title={label} onClick={() => set({ shape: k })}><Ic /></T> })}</div>
+                <span className="tools-sep" />
+              </>)}
               <span className="dots colors">{INK_COLORS.map(c => <T key={c} cls="dot" on={tool.color === c} title={c} onClick={() => set({ color: c })}><span className="disc" style={{ background: c, width: 14, height: 14 }} /></T>)}</span>
               <span className="tools-sep" />
               <span className="dots">{INK_SIZES.map(w => <T key={w} cls="dot" on={tool.size === w} title={`${w}px`} onClick={() => set({ size: w })}><span className="disc" style={{ width: sizeDot(w, INK_SIZES[INK_SIZES.length - 1]), height: sizeDot(w, INK_SIZES[INK_SIZES.length - 1]), background: tool.color }} /></T>)}</span>

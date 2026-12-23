@@ -6,10 +6,11 @@
 import { createHash } from 'node:crypto'
 import { ACADEMIC } from '../../src/palette.js'
 import * as terms from './terms.mjs'
-import { COURSES, weekFor } from './terms.mjs'
+import { COURSES, weekFor, whereOn } from './terms.mjs'
 import { expandMeetings, addDays, weekdayOf } from '../../src/calendar.js'
+import { TZ, torontoParts, stampOf, torontoToday, stampFor } from '../../src/toronto.js'
 
-export const TZ = 'America/Toronto'
+export { TZ, torontoParts, stampOf, torontoToday, stampFor }
 export const YEAR_END = '2027-04-30'            // tests and deadlines are pushed through the end of the academic year
 export const DEFAULT_HORIZON = 35               // meetings this many days ahead
 export const DEFAULT_MAX_WRITES = 60            // per run; the diff converges over mornings
@@ -36,28 +37,7 @@ export function nearestGoogleColor(hex) {
 
 // ---- Toronto time ------------------------------------------------------------------------------
 // Everything is stamped with the offset Toronto has at that instant (-04:00 until 2026-11-01, -05:00 after),
-// through Intl, so the files are right whatever zone the Mac is in.
-const PARTS = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'longOffset' })
-const pad = n => String(n).padStart(2, '0')
-export function torontoParts(d) {
-  const p = Object.fromEntries(PARTS.formatToParts(d).map(x => [x.type, x.value]))
-  let off = p.timeZoneName === 'GMT' || p.timeZoneName === 'UTC' ? '+00:00' : p.timeZoneName.replace(/^(GMT|UTC)/, '')
-  if (/^[+-]\d$/.test(off)) off = off[0] + '0' + off[1]
-  if (/^[+-]\d{2}$/.test(off)) off += ':00'
-  return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}:${p.second}`, offset: off }
-}
-const offsetMs = off => { const m = /^([+-])(\d{2}):(\d{2})$/.exec(off); return m ? (m[1] === '-' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3])) * 60000 : 0 }
-// An instant as a Toronto ISO stamp: '2026-11-05T13:00:00-05:00'.
-export const stampOf = d => { const p = torontoParts(d); return `${p.date}T${p.time}${p.offset}` }
-export const torontoToday = (d = new Date()) => torontoParts(d).date
-// The stamp of a wall-clock time on a date, Toronto offset for that moment (DST-correct).
-export function stampFor(dateIso, hhmm) {
-  const [y, m, d] = dateIso.split('-').map(Number), [hh, mi] = hhmm.split(':').map(Number)
-  const wall = Date.UTC(y, m - 1, d, hh, mi, 0)
-  let t = wall
-  for (let i = 0; i < 2; i++) t = wall - offsetMs(torontoParts(new Date(t)).offset)
-  return `${dateIso}T${pad(hh)}:${pad(mi)}:00${torontoParts(new Date(t)).offset}`
-}
+// through Intl, so the files are right whatever zone the Mac is in. The helpers live in src/toronto.js (SPEC §20.76).
 // The Toronto date an event starts on: date-only stays; an instant with Z or an offset is converted; a bare local time keeps its date.
 export function dateOfStart(s) {
   const v = String(s || '')
@@ -102,8 +82,8 @@ const weekLine = (courseKey, c, date) => { const w = c?.term ? weekFor(c.term, d
 function testsOf(courseKey, c, hub, today, yearEnd) {
   const rows = new Map()
   const items = (c.grading?.components || []).filter(x => x.key === 'tests').flatMap(x => x.items || []).filter(i => i.date)
-  for (const [date, title] of c.tests || []) { const it = items.find(i => i.date === date); rows.set(date, { date, title: (it?.label || title).split(' · ')[0], coverage: it?.coverage || null, assumed: !!it?.assumed, url: null, source: 'syllabus' }) }
-  for (const it of items) if (!rows.has(it.date)) rows.set(it.date, { date: it.date, title: it.label.split(' · ')[0], coverage: it.coverage || null, assumed: !!it.assumed, url: null, source: 'syllabus' })
+  for (const [date, title] of c.tests || []) { const it = items.find(i => i.date === date); rows.set(date, { date, title: (it?.label || title).split(' · ')[0], coverage: it?.coverage || null, assumed: !!it?.assumed, at: it?.at || null, url: null, source: 'syllabus' }) }
+  for (const it of items) if (!rows.has(it.date)) rows.set(it.date, { date: it.date, title: it.label.split(' · ')[0], coverage: it.coverage || null, assumed: !!it.assumed, at: it.at || null, url: null, source: 'syllabus' })
   for (const t of hub?.tests || []) {
     if (t.courseKey !== courseKey || !t.date) continue
     const cur = rows.get(t.date)
@@ -112,14 +92,18 @@ function testsOf(courseKey, c, hub, today, yearEnd) {
   }
   return [...rows.values()].filter(r => r.date >= today && r.date <= yearEnd).sort((a, b) => a.date.localeCompare(b.date))
 }
-// The timetable slot a course has on a date (its first meeting that weekday), or null.
-const slotOn = (c, date) => (c.meetings || []).filter(m => m.day === weekdayOf(date)).sort((a, b) => a.start.localeCompare(b.start))[0] || null
+// The timetable slot a course has on a date (its first meeting that weekday), in that term's room (SPEC §20.113), or null.
+const slotOn = (c, date) => { const m = (c.meetings || []).filter(m => m.day === weekdayOf(date)).sort((a, b) => a.start.localeCompare(b.start))[0]; return m ? { ...m, where: whereOn(m, date) } : null }
 
 // → { desired: [row], counts, warnings }. Rows are sorted by start, then tag. Tests, deadlines and tutorials by
 // default; lectures when `lectures` (SLATE_CAL_LECTURES=1). A test takes its day's slot and that meeting is dropped;
 // a test on a day with no meeting is all-day; a deadline is the last half hour before it is due. Deadline rows
 // without a time (unconfirmed WebAssign sets, SPEC §20.2) are skipped until confirmed.
-export function desiredEvents({ courses = COURSES, hub = null, today, horizon = DEFAULT_HORIZON, yearEnd = YEAR_END, lectures = false, syllabus } = {}) {
+// `classes`: Claude's word on single classes (Hub/_brain.json, when Claude is the brain): a class it cancelled is not an
+// event, its topic is in the description, and one it says is another kind that day (SPEC §20.93) is that kind in the
+// summary, the description and the tag. A slot that was pushed stays pushed under its new kind — a lecture in a tutorial's
+// slot keeps its event — as long as the tag has a word for that kind (lecture, tutorial).
+export function desiredEvents({ courses = COURSES, hub = null, today, horizon = DEFAULT_HORIZON, yearEnd = YEAR_END, lectures = false, syllabus, classes = null } = {}) {
   if (!today) throw new Error('desiredEvents: today is required')
   const warnings = [], counts = { meetings: 0, tutorials: 0, lectures: 0, tests: 0, deadlines: 0, skippedDeadlines: 0 }
   if (!hub) warnings.push('no Hub/_hub.json: deadlines skipped')
@@ -128,8 +112,9 @@ export function desiredEvents({ courses = COURSES, hub = null, today, horizon = 
   for (const [courseKey, c] of Object.entries(courses)) {
     const code = codeOf(courseKey, c), color = nearestGoogleColor(c.color)
     for (const t of testsOf(courseKey, c, hub, today, yearEnd)) {
-      const slot = slotOn(c, t.date)
-      if (slot) taken.add(`${courseKey}|${t.date}|${slot.kind}`)
+      // A test's own `at` (terms.mjs grading item) wins over the class it replaces, which is still dropped.
+      const meeting = slotOn(c, t.date), slot = t.at ? { ...meeting, ...t.at } : meeting
+      if (meeting) taken.add(`${courseKey}|${t.date}|${meeting.kind}`)
       const base = { tag: tagOf(code, t.date, 'test'), kind: 'test', course: code, courseKey, date: t.date, allDay: !slot,
         start: slot ? stampFor(t.date, slot.start) : t.date, end: slot ? stampFor(t.date, slot.end) : addDays(t.date, 1),
         summary: `${code} · ${t.title}`, location: slot?.where || '', color, reminders: REMINDERS.test }
@@ -139,9 +124,10 @@ export function desiredEvents({ courses = COURSES, hub = null, today, horizon = 
     }
   }
   // Meetings on every class day in the horizon, through the one expansion (src/calendar.js).
-  const kinds = new Set(lectures ? ['Tutorial', 'Lecture'] : ['Tutorial'])
-  for (const m of expandMeetings(today, addDays(today, horizon), syllabus ? { courses, syllabus } : { courses })) {
-    if (m.cancelled || !kinds.has(m.kind) || taken.has(`${m.courseKey}|${m.date}|${m.kind}`)) continue
+  const kinds = new Set(lectures ? ['Tutorial', 'Lecture'] : ['Tutorial']), tagged = new Set(['Tutorial', 'Lecture'])
+  for (const m of expandMeetings(today, addDays(today, horizon), { courses, classes, ...(syllabus ? { syllabus } : {}) })) {
+    // `taken` holds the timetable's slot (its meeting id), whatever kind the class is that day
+    if (m.cancelled || !tagged.has(m.kind) || !(kinds.has(m.kind) || kinds.has(m.was)) || taken.has(m.id)) continue
     const c = courses[m.courseKey], code = codeOf(m.courseKey, c), kind = m.kind.toLowerCase()
     const base = { tag: tagOf(code, m.date, kind), kind, course: code, courseKey: m.courseKey, date: m.date, allDay: false,
       start: stampFor(m.date, m.start), end: stampFor(m.date, m.end), summary: `${code} · ${m.kind}`, location: m.where || '', color: nearestGoogleColor(c?.color), reminders: null }
@@ -152,9 +138,12 @@ export function desiredEvents({ courses = COURSES, hub = null, today, horizon = 
   // Deadlines: unsubmitted Quercus (and confirmed WebAssign) rows with a real due time. problems.mjs stamps an
   // unconfirmed WebAssign row's `due` at 23:59 of its assumed day while marking it `confirmed: false, dueTime: null`;
   // the stamp alone is not a time, so those rows are skipped until confirmed (SPEC §20.2: the calendar leaves them alone).
-  const noTime = []
+  // A course slate no longer has (dropped, SPEC §20.95) is no event: until the next fetch rebuilds the hub from COURSES,
+  // yesterday's _hub.json still holds its rows, and drawn without their course they would rewrite its events.
+  const noTime = [], gone = new Set()
   for (const d of hub?.deadlines || []) {
     if (d.submitted) continue
+    if (d.courseKey && !courses[d.courseKey]) { gone.add(d.courseKey); continue }
     const due = String(d.due || '')
     const unconfirmed = d.confirmed === false || (d.source === 'syllabus' && d.dueTime == null)
     if (unconfirmed || !/T\d{2}:\d{2}/.test(due) || Number.isNaN(Date.parse(due))) { noTime.push(d.title || '?'); counts.skippedDeadlines++; continue }
@@ -169,6 +158,7 @@ export function desiredEvents({ courses = COURSES, hub = null, today, horizon = 
     counts.deadlines++
   }
   if (noTime.length) warnings.push(`${noTime.length} deadline${noTime.length > 1 ? 's' : ''} without a due time skipped (unconfirmed): ${noTime.slice(0, 5).join(', ')}`)
+  if (gone.size) warnings.push(`deadlines of a course slate no longer has left out: ${[...gone].join(', ')}`)
   rows.sort((a, b) => String(a.start).localeCompare(String(b.start)) || a.tag.localeCompare(b.tag))
   return { desired: rows, counts, warnings }
 }
@@ -351,12 +341,12 @@ export function selftest() {
   // Tuesday tutorial that week stays.
   check('ECO208 Term Test 1 takes the lecture slot', () => { const t = d.find(r => r.tag === 'slate:ECO208:2026-10-15:test'); return t && t.summary === 'ECO208 · Term Test 1' && t.start === '2026-10-15T13:00:00-04:00' && t.end === '2026-10-15T15:00:00-04:00' && !t.allDay && t.location === 'SS 2118' && d.some(r => r.tag === 'slate:ECO208:2026-10-13:tutorial') ? null : JSON.stringify(t) })
   check('Quercus url reaches the test description', () => d.find(r => r.tag === 'slate:ECO208:2026-10-15:test')?.description.includes('assignments/1') ? null : 'url missing')
-  check('ECO227 Test 2 is all-day (no meeting on a Tuesday)', () => { const t = d.find(r => r.tag === 'slate:ECO227:2026-12-08:test'); return t && t.allDay && t.start === '2026-12-08' && t.end === '2026-12-09' ? null : JSON.stringify(t) })
+  check('ECO227 Test 2 takes its own `at` on a day with no meeting (Tue Dec 8, 1–3 pm, UC 140)', () => { const t = d.find(r => r.tag === 'slate:ECO227:2026-12-08:test'); return t && !t.allDay && t.start === '2026-12-08T13:00:00-05:00' && t.end === '2026-12-08T15:00:00-05:00' && t.location === 'UC 140' ? null : JSON.stringify(t) })
   // One per course per date from the syllabus (COURSES[k].tests and dated grading items), so a course added in term counts too.
   const syllabusTests = Object.values(COURSES).reduce((n, c) => n + new Set([...(c.tests || []).map(([date]) => date), ...(c.grading?.components || []).filter(x => x.key === 'tests').flatMap(x => x.items || []).map(i => i.date)]
     .filter(date => date && date >= today && date <= YEAR_END)).size, 0)
   check(`${syllabusTests} tests through April`, () => plan.counts.tests === syllabusTests ? null : `tests: ${plan.counts.tests}, syllabus: ${syllabusTests}`)
-  check('DST offsets', () => d.find(r => r.tag === 'slate:ECO208:2026-12-01:test')?.start.endsWith('-05:00') && d.find(r => r.tag === 'slate:ECO208:2026-10-15:test')?.start.endsWith('-04:00') ? null : 'offset wrong')
+  check('DST offsets', () => d.find(r => r.tag === 'slate:ECO208:2026-12-03:test')?.start.endsWith('-05:00') && d.find(r => r.tag === 'slate:ECO208:2026-10-15:test')?.start.endsWith('-04:00') ? null : 'offset wrong')
   check('colours', () => { const c = k => d.find(r => r.course === k)?.color?.name; return c('ECO206') === 'Blueberry' && c('ECO208') === 'Basil' && c('ECO227') === 'Tangerine' ? null : [c('ECO206'), c('ECO208'), c('ECO227')].join(',') })
   check('deadline: 30 minutes ending at due, Toronto, id from the url', () => { const r = d.find(x => x.tag === 'slate:ECO208:2026-12-11:due:99'); return r && r.start === '2026-12-11T23:29:59-05:00' && r.end === '2026-12-11T23:59:59-05:00' && r.summary === 'ECO208 · Assignment 1 · due' && r.reminders?.[1].minutes === 120 ? null : JSON.stringify(r) })
   check('unconfirmed WebAssign row (stamped, dueTime null) and a past deadline are skipped', () => plan.counts.deadlines === 2 && plan.counts.skippedDeadlines === 1 && plan.warnings.some(w => /without a due time/.test(w) && /Fall-Ex1/.test(w)) && !d.some(r => r.kind === 'due' && r.date === '2026-09-25') ? null : JSON.stringify({ counts: plan.counts, warnings: plan.warnings, due: d.filter(r => r.kind === 'due').map(r => r.tag) }))
@@ -367,6 +357,12 @@ export function selftest() {
     return p.counts.tests === 1 && t && t.allDay && t.summary === 'ZZZ999 · Test 1' && t.description.includes('Covers: Weeks 1–8') ? null : JSON.stringify({ counts: p.counts, t })
   })
   check('no hub → warning, no deadlines', () => { const p = desiredEvents({ hub: null, today }); return p.counts.deadlines === 0 && p.warnings.some(w => /_hub\.json/.test(w)) ? null : JSON.stringify(p.warnings) })
+  // A course dropped since the last fetch (SPEC §20.95): yesterday's hub still holds its deadline.
+  check('a deadline of a course slate no longer has is no event', () => {
+    const gone = { course: 'ZZZ999', courseKey: 'ZZZ 999H1', title: 'Quiz #2 (5%)', due: '2026-11-15T14:00:00Z', url: 'https://q.utoronto.ca/courses/1/assignments/7', source: 'quercus', submitted: false }
+    const p = desiredEvents({ hub: { ...hub, deadlines: [...hub.deadlines, gone] }, today })
+    return !p.desired.some(r => r.tag.startsWith('slate:ZZZ999:')) && p.counts.deadlines === plan.counts.deadlines && p.warnings.some(w => w.includes('ZZZ 999H1')) ? null : JSON.stringify({ counts: p.counts, warnings: p.warnings })
+  })
   check('sorted by start', () => d.every((r, i) => i === 0 || String(d[i - 1].start) <= String(r.start)) ? null : 'unsorted')
   check('stampFor', () => stampFor('2026-11-05', '13:00') === '2026-11-05T13:00:00-05:00' && stampFor('2026-10-15', '13:00') === '2026-10-15T13:00:00-04:00' ? null : stampFor('2026-11-05', '13:00'))
   // diff fixtures

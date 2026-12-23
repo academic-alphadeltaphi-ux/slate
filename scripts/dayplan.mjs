@@ -5,6 +5,7 @@
 //
 //   node scripts/dayplan.mjs [--date 2026-09-30]      the day: each block, draft or confirmed, with what the day holds
 //   node scripts/dayplan.mjs --draft [--now 14:00]     the packer's draft in place of Claude's own (brain off, a test)
+//   Every hour, --now included, is on the student's clock, and the city is named when it is not Toronto's (SPEC §20.138)
 //   --workable <eventId> · --busy <eventId>   an event he can, or cannot, work through
 //   --json   the day as JSON on the last line      --dry   write nothing      --root <path>   another notes root
 import { todayIso } from './lib/terms.mjs'
@@ -47,7 +48,7 @@ const { g, day, changed } = await D.serialDay(ROOT, async () => {
   return { g, day, changed }
 })
 const v = D.viewDay(g, day)
-log(`${date} · ${D.statusLine(v)}${v.draft?.steer ? ` · ${v.draft.steer}` : ''}`)
+log(`${date} · ${D.clockLine(v) ? `${D.clockLine(v)} · ` : ''}${D.statusLine(v)}${v.draft?.steer ? ` · ${v.draft.steer}` : ''}`)
 for (const l of D.dayLines(v)) log(`  ${l}`)
 log(`${changed && !DRY ? 'Hub/_day.json written' : 'nothing written'}${DRY ? ' (dry run)' : ''}${g.prefsCreated ? ' · Hub/_day-prefs.json created with the defaults' : ''}${g.brainOn ? ' · Claude drafts the day: node scripts/day-agent.mjs' : ''}.`)
 if (JSON_OUT) console.log(JSON.stringify(v))

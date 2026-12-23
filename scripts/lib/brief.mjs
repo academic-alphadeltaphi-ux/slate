@@ -7,7 +7,7 @@
 // with the reason. Claude confirms or corrects; nothing here decides.
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { COURSES, weeks, weekFor, todayIso, isClassDay } from './terms.mjs'
+import { COURSES, weeks, weekFor, todayIso, isClassDay, whereOn } from './terms.mjs'
 import { SYLLABUS } from './syllabus.mjs'
 import { readBrain, inboxItems, weekNOf } from './brain.mjs'
 import { readJson } from './problems.mjs'
@@ -15,6 +15,7 @@ import { bucketFor, FOLDER, pageWeek, fileWeek, isAdmin, ownWeeks } from './fili
 import { meetingId, testsFor } from '../../src/calendar.js'
 import { readReview, reviewBrief } from './review.mjs'
 import { namesIt } from '../../src/resolve.js'
+import { readTicked } from './ticked.mjs'
 
 const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, sept: 9, oct: 10, nov: 11, dec: 12 }
 const pad = n => String(n).padStart(2, '0')
@@ -55,7 +56,8 @@ async function excerptOf(root, page, n) {
   return parts.join('\n').slice(0, n + 200)
 }
 
-const partFor = (info, folder) => {
+// The class a page in `folder` is for when nothing else says (also a problem page's last answer, SPEC §20.92).
+export const partFor = (info, folder) => {
   const kinds = new Set((info.meetings || []).map(m => m.kind))
   if (kinds.size <= 1) return kinds.size ? (kinds.has('Tutorial') ? 'tutorial' : 'lecture') : 'both'
   if (folder === 'Problems') return 'tutorial'
@@ -192,6 +194,8 @@ export async function buildBrief(root, courseKey, { today = todayIso(), horizon 
   const everything = (await inboxItems(root, { all: true })).filter(it => it.courseKey === courseKey)
   const items = everything.filter(it => all || (it.status || 'waiting') === 'waiting')
   const brain = await readBrain(root), hub = await readJson(path.join(root, 'Hub', '_hub.json'), null)
+  // what he ticked in slate that has no box on a Plan page (SPEC §20.74): a hand-in he ticked is in, wherever he handed it
+  const ticks = Object.values((await readTicked(root)).rows), tickedUrl = new Set(ticks.map(x => normUrl(x?.url)).filter(Boolean))
   // What a task is decided from once the inbox is empty: the announcements of the last fortnight, reviewed or not, and
   // what is already filed in the weeks around today. Without these a tasks-only session has nothing to go on.
   const since = addDays(today, -14)
@@ -227,12 +231,13 @@ export async function buildBrief(root, courseKey, { today = todayIso(), horizon 
       // isClassDay knows every term; the course has its own. A Winter course's Tuesday is not a class in October (its
       // prep tasks would have linked nowhere, and the link gate found them: scenario `resume`, 2026-09-29)
       const w = weekFor(info.term, d); if (!w) continue
-      classes.push({ date: d, day: m.day, kind: m.kind, start: m.start, end: m.end, where: m.where || null, week: w?.label || null, link: await weekPage(w), ...(ov?.cancel ? { cancelled: ov.cancel } : {}), ...(ov?.topic ? { topic: ov.topic } : {}) })
+      // `as`/`where`: what the class is that day and its room (SPEC §20.93); a task may name it by either kind
+      classes.push({ date: d, day: m.day, kind: ov?.as || m.kind, ...(ov?.as && ov.as !== m.kind ? { timetable: m.kind } : {}), start: m.start, end: m.end, where: ov?.where || whereOn(m, d) || null, week: w?.label || null, link: await weekPage(w), ...(ov?.cancel ? { cancelled: ov.cancel } : {}), ...(ov?.topic ? { topic: ov.topic } : {}) })
     }
   }
   const waiting = [], reviews = []
   for (const it of items) {
-    const base = { id: it.id, kind: it.kind || 'page', title: it.title, page: it.page, module: it.module || null, heading: it.heading || null, from: it.from || null, posted: it.posted || null, quercus: it.quercus || null }
+    const base = { id: it.id, kind: it.kind || 'page', title: it.title, page: it.page, module: it.module || null, heading: it.heading || null, from: it.from || null, posted: it.posted || null, quercus: it.quercus || null, ...(it.note ? { note: it.note } : {}) }
     const text = await excerptOf(root, it.page, excerpt)
     // a page that changed on Quercus (`page-update`) already lives where it was put: it is read, not placed
     if (it.kind === 'announcement' || it.kind === 'changed' || it.kind === 'update' || it.kind === 'page-update') reviews.push({ ...base, excerpt: text })
@@ -249,14 +254,15 @@ export async function buildBrief(root, courseKey, { today = todayIso(), horizon 
   const dl = []
   for (const d of (hub?.deadlines || []).filter(d => d.courseKey === courseKey)) {
     const due = toronto(d.due)
-    dl.push({ title: d.title, due, url: d.url || null, link: d.url || d.page || await weekPage(weekFor(info.term, d.dueDate || due.slice(0, 10))), points: d.points ?? null, submitted: !!d.submitted })
+    const ticked = (!!d.url && tickedUrl.has(normUrl(d.url))) || ticks.some(x => x?.type === 'hand-in' && x.courseKey === courseKey && x.title === d.title)
+    dl.push({ title: d.title, due, url: d.url || null, link: d.url || d.page || await weekPage(weekFor(info.term, d.dueDate || due.slice(0, 10))), points: d.points ?? null, submitted: !!d.submitted || ticked, ...(ticked && !d.submitted ? { tickedInSlate: true } : {}), ...(d.offline ? { offline: true } : {}) })
   }
   const tests = (hub?.tests || []).filter(t => t.courseKey === courseKey && t.date >= today).slice(0, 4).map(t => ({ title: t.title, date: t.date }))
   // an open task whose link opens nothing says why (`linkProblem`): give it one with `task edit` while the course is open
   const tasks = []
   for (const t of Object.values(brain.tasks || {}).filter(t => t && !t.withdrawn && t.courseKey === courseKey)) {
     const problem = t.done ? null : await linkProblem(root, courseKey, t.link)
-    tasks.push({ id: t.id, what: t.what, class: t.attach?.class || null, week: t.attach?.week ?? null, due: t.due || null, level: t.level, kind: t.kind || null, link: t.link || null, ...(problem ? { linkProblem: problem } : {}) })
+    tasks.push({ id: t.id, what: t.what, class: t.attach?.class || null, week: t.attach?.week ?? null, due: t.due || null, level: t.level, kind: t.kind || null, link: t.link || null, ...(t.done ? { done: true } : {}), ...(problem ? { linkProblem: problem } : {}) })
   }
   const questions = Object.values(brain.questions || {}).filter(q => q && !q.answered && q.courseKey === courseKey).map(q => ({ id: q.id, text: q.text }))
   // Nothing waiting is not nothing to do: a class in the next few days with no task yet, or a deadline with none, still
@@ -269,7 +275,11 @@ export async function buildBrief(root, courseKey, { today = todayIso(), horizon 
   const soon = addDays(today, 6)
   const attachedTo = (date, kind) => tasks.some(t => t.class?.date === date && t.class?.kind === kind)
   const classNeeds = classes.filter(c => c.date <= soon && !c.cancelled && !attachedTo(c.date, c.kind))
-  const dueNeeds = dl.filter(d => !d.submitted && d.due.slice(0, 10) <= soon && !tasks.some(t => t.due && d.due.startsWith(t.due)))
+  // A deadline needs a task when nothing is in, its day still means something (a paper or in-room one is over once its day
+  // is past), and no task — open or ticked — is already for it: by its link, else by its day. A "(late)" task he ticked was
+  // matched by neither when its day was not the deadline's, and a new one was written every morning (SPEC §20.74).
+  const forIt = (t, d) => (!!d.url && normUrl(t.link) === normUrl(d.url)) || (t.due && d.due.startsWith(t.due))
+  const dueNeeds = dl.filter(d => !d.submitted && d.due.slice(0, 10) <= soon && !(d.offline && d.due.slice(0, 10) < today) && !tasks.some(t => forIt(t, d)))
   if (!items.length && !classNeeds.length && !dueNeeds.length && !flagged.needs.length && !flagged.orphans.length) return null
   const near = wks.filter(w => addDays(w.monday, 27) >= today && w.monday <= addDays(today, 42))
   return {

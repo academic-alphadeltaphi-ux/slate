@@ -7,13 +7,16 @@ async function req(method, url, body, raw) {
   if (!r.ok) { const e = new Error(data.error || r.statusText); e.status = r.status; e.data = data; throw e }
   return repaint(data)
 }
+// A page or its ink saved: the window title shows ✎ for a while (src/windowTitle.js, SPEC §20.79).
+const edited = r => { window.dispatchEvent(new Event('slate:edit')); return r }
 const bus = { es: null, subs: new Set() }
 export const api = {
   tree: () => req('GET', '/api/tree'),
+  window: title => req('PUT', '/api/window', { title }).catch(() => { }),
   pages: dir => req('GET', `/api/pages?dir=${enc(dir)}`),
   page: p => req('GET', `/api/page?path=${enc(p)}`),
-  savePage: (path, blocks, baseHash) => req('PUT', '/api/page', { path, blocks, baseHash }),
-  saveLayout: (path, layout, baseLayoutHash) => req('PUT', '/api/layout', { path, layout, baseLayoutHash }),
+  savePage: (path, blocks, baseHash) => req('PUT', '/api/page', { path, blocks, baseHash }).then(edited),
+  saveLayout: (path, layout, baseLayoutHash) => req('PUT', '/api/layout', { path, layout, baseLayoutHash }).then(edited),
   createNotebook: name => req('POST', '/api/notebook', { name }),
   createSection: (notebook, name) => req('POST', '/api/section', { notebook, name }),
   createPage: ({ dir, parent, title }) => req('POST', '/api/page', { dir, parent, title }),
@@ -48,6 +51,9 @@ export const api = {
   course: key => req('GET', `/api/course?key=${enc(key)}`),
   // his own marks and target for a course (SPEC §21.12): marks whole ({} forgets them), target a percent or null; → { course }
   saveMarks: (course, patch) => req('PUT', '/api/marks', { course, ...patch }),
+  // what he ticked that has no box on a Plan page (SPEC §20.74): → { rows: { id: { at, title, courseKey, by, url, type } } }
+  ticked: () => req('GET', '/api/ticked'),
+  tick: (id, done, row = null) => req('PUT', '/api/ticked', { id, done, row }),
   // a topic flagged for review (SPEC §21.13): { topic, note, id? } flags or changes one, { remove: true, id? } takes one (or
   // the week's every one) off; → { week } the week's flags as they stand
   review: (course, n, week, op) => req('PUT', '/api/review', { course, n, week, ...op }),
@@ -64,6 +70,9 @@ export const api = {
   daySendStatus: () => req('GET', '/api/day/send/status'),
   dayPrefs: prefs => req('POST', '/api/day/prefs', { prefs }),
   work: body => req('POST', '/api/work', body),
+  studyTime: () => req('GET', '/api/study-time'),
+  setStudyTime: (id, answer) => req('PUT', '/api/study-time', { id, ...answer }),
+  setStudyGoal: hours => req('PUT', '/api/study-time', { goalHours: hours }),
   workStatus: () => req('GET', '/api/work'),
   attendance: body => req('POST', '/api/attendance', body),
   estimates: () => req('GET', '/api/estimates'),

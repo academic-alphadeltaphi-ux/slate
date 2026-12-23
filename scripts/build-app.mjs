@@ -8,7 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { WIN, REAL_WIN, LOCAL_APP, desktopDir, powershell } from './lib/platform.mjs'
+import { WIN, REAL_WIN, LOCAL_APP, desktopDir, electronCommand, powershell } from './lib/platform.mjs'
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
@@ -79,7 +79,7 @@ if (ED.crest) {
   // every copy's icon was a broken-image placeholder (found 2026-09-29, rendering the icon to look at it)
   fs.writeFileSync(iconSvg, fs.readFileSync(path.join(REPO, 'desktop', 'icon-adphi.svg'), 'utf8').split('{{CREST}}').join(crest))
 }
-run(path.join(REPO, 'node_modules', '.bin', 'electron'), [path.join(REPO, 'scripts', 'render-icon.cjs'), iconSvg, png1024], { stdio: 'ignore' })
+{ const e = electronCommand(path.join(REPO, 'node_modules', '.bin', 'electron'), [path.join(REPO, 'scripts', 'render-icon.cjs'), iconSvg, png1024]); run(e.cmd, e.args, { stdio: 'ignore' }) }
 if (!fs.existsSync(png1024)) throw new Error('icon render produced nothing — is electron installed?')
 const iconset = path.join(tmp, 'slate.iconset'); fs.mkdirSync(iconset)
 for (const [name, size] of [['icon_16x16', 16], ['icon_16x16@2x', 32], ['icon_32x32', 32], ['icon_32x32@2x', 64], ['icon_128x128', 128], ['icon_128x128@2x', 256], ['icon_256x256', 256], ['icon_256x256@2x', 512], ['icon_512x512', 512], ['icon_512x512@2x', 1024]])

@@ -14,10 +14,15 @@ import os from 'node:os'
 import path from 'node:path'
 import { guardFlags } from './lib/argv.mjs'
 import { notesRoot } from './lib/root.mjs'
+import { skipOffMac, MAC, PLATFORM } from './lib/platform.mjs'
 
 guardFlags(['--check', '--course', '--dry-run', '--force', '--json', '--page', '--root', '--settle'])
 
 const args = process.argv.slice(2)
+// Apple Vision exists only on a Mac, and the ink sidecars this writes are the Mac's files (SPEC §20.87): off macOS, one
+// line and out, before a sidecar is read. `--check` still answers "not available" (exit 3) for whoever asks.
+if (!args.includes('--check')) skipOffMac('hwr.mjs', 'handwriting recognition needs Apple Vision', { json: args.includes('--json') })
+else if (!MAC) { console.log(JSON.stringify({ available: false, runner: null, engine: null, note: `Handwriting recognition needs Apple Vision; this machine is ${PLATFORM}.` })); process.exit(3) }
 const flag = (n, d) => { const i = args.indexOf(n); return i < 0 ? d : args[i + 1] }
 const ROOT = notesRoot(process.argv)
 process.env.SLATE_ROOT = ROOT   // server/fs.js reads it at import time, so it is set before the dynamic imports

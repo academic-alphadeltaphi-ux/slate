@@ -70,7 +70,10 @@ files. Nothing here needs the app: edit with any tool, the app picks changes up 
 - **Ink** is stroke data, never an image: \`{ "id", "type": "ink", "parent"?, "parentW"?,
   "strokes": [{ "id", "tool": "pen" | "highlighter", "color", "width", "pen": true,
   "points": [[x, y, pressure, ms], …] }] }\`. Coordinates are page pixels, or relative to the parent
-  element. \`pen: false\` means a mouse drew it and pressure is meaningless. Handwriting recognition
+  element. \`pen: false\` means a mouse drew it and pressure is meaningless. A stroke with
+  \`"shape": "line" | "arrow" | "rect" | "ellipse"\` was drawn with the Shapes tool (its outline as
+  points, drawn as an even line) and is not writing; a highlighter stroke with \`"nib": "square"\` is
+  drawn with a square tip under the handwriting. Handwriting recognition
   can read \`points\` directly. An ink element may also carry the handwriting as the app recognised
   it: \`text\` (the lines joined by newlines; \`""\` when the ink is marks, not writing), \`textAt\`,
   \`inkHash\` (of the stroke ids at recognition time — when it no longer matches, the text is out of
@@ -100,7 +103,10 @@ A course whose textbook is in slate has a \`Textbook\` section (ECO227's WMS, th
 ECO206's Perloff, one PDF): one page per chapter carrying the chapter as a PDF — printed from the e-book's documents, or
 the chapter's pages copied out of the book behind a cover — the source under \`Textbook/_source/\` (the chapter documents,
 or \`book.pdf\`), an e-book's figures under \`Textbook/_images/\`, and \`Textbook/_textbook.json\`, the index (\`format\`:
-\`mindtap\` or \`pdf\`) — all written by \`slate/scripts/textbook.mjs import\`, never by hand. Each morning
+\`mindtap\` or \`pdf\`) — all written by \`slate/scripts/textbook.mjs import\`, never by hand. A \`screenshots\` book
+(ECO208's Williamson, read on BibliU, which gives no file) is the exception: its chapter pages carry PDFs merged from
+the student's own screenshots and are placed by hand, and the morning pass writes nothing for it beyond the week map
+\`Textbook/_weeks.json\` (\`textbook.mjs week\`, recorded from the professor's Friday post). Each morning
 \`slate/scripts/textbook.mjs\` reads what each week names in the book — the outline's \`chapters\` line
 (\`slate/scripts/lib/syllabus.mjs\`, ECO227) or, when the professor publishes the outline week by week on Quercus, the
 synced topic page's own "Read: Textbook 3.1–3.3" line (ECO206) — and puts just those sections onto the week's own

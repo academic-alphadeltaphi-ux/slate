@@ -21,7 +21,8 @@ guardFlags(['--course', '--root', '--desk', '--dry-run', '--json'])
 const args = process.argv.slice(2), opt = k => (args.includes(k) ? args[args.indexOf(k) + 1] : undefined)
 const DRY = args.includes('--dry-run'), JSON_OUT = args.includes('--json'), ONLY = opt('--course')
 const ROOT = notesRoot(process.argv)
-const DESK = path.resolve(opt('--desk') || path.join(os.homedir(), 'Desktop'))
+// SLATE_DESKTOP_DIR: a shadow morning's copy of the Desktop folders (SPEC §20.87); unset, the real ~/Desktop.
+const DESK = path.resolve(opt('--desk') || process.env.SLATE_DESKTOP_DIR || path.join(os.homedir(), 'Desktop'))
 if (ONLY && !COURSES[ONLY]) { console.error(`not a course in scripts/lib/terms.mjs: ${ONLY}`); process.exit(2) }
 
 // slate's own caches beside a document are not documents.

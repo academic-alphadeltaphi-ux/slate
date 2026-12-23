@@ -9,18 +9,35 @@ const { app } = require('electron')
 const fs = require('node:fs')
 const { printPages } = require('../desktop/print.cjs')
 
-const say = s => process.stdout.write(s + '\n')
+// The lines go to the server through a pipe. When the server dies (a test that gave up, a crash), the pipe has no reader
+// and the next write fails with EPIPE, reported a tick later as an 'error' event on the stream, which no try/catch around
+// the write can see. Unheard, Electron shows it as a modal "A JavaScript error occurred in the main process" box on the
+// screen and the process hangs behind it (2026-12-10, SPEC §20.106). A failed write means nobody reads us: stop.
+let piped = true
+const say = s => { if (piped) process.stdout.write(s + '\n') }
 const manifestPath = process.argv.slice(1).reverse().find(a => a.endsWith('.json'))
 let manifest = null
 try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) } catch (e) { say('fail -1 cannot read the manifest: ' + (e && e.message)); process.exit(2) }
 
 app.dock?.hide()                                   // no Dock icon, no focus stealing
 app.on('window-all-closed', () => { })             // we exit ourselves once the last line is written
-let job = null
-const bail = () => { if (job) job.cancel(); setTimeout(() => app.exit(0), 300) }
+let job = null, bailing = false
+const bail = () => { if (bailing) return; bailing = true; if (job) job.cancel(); setTimeout(() => app.exit(0), 300) }
+const orphan = () => { piped = false; bail() }
 process.on('SIGTERM', bail); process.on('SIGINT', bail)
+process.stdout.on('error', orphan); process.stderr.on('error', orphan)
+// The parent watch: a server killed while a page loads leaves nothing to write for up to 90 s, so the pipe alone would
+// notice late. Reparented (ppid changed: to launchd, init or a subreaper) or the parent's pid gone means the same thing.
+const PARENT = process.ppid
+const parentGone = () => {
+  if (PARENT <= 1) return false                    // started by launchd/init itself: nothing to watch
+  if (process.ppid !== PARENT) return true
+  try { process.kill(PARENT, 0); return false } catch (e) { return e.code === 'ESRCH' }
+}
+setInterval(() => { if (parentGone()) orphan() }, 2000).unref()
 
 app.whenReady().then(async () => {
+  if (bailing) return
   job = printPages(manifest, say)
   await job.done
   app.exit(0)

@@ -85,6 +85,9 @@ export default function Sidebar({ tree, selected, onSelectSection, actions, rena
         {ED.work !== false && <div className={'row home-row' + (screen === 'work' ? ' selected' : '')} onClick={() => onScreen('work')} title="Your day, packed into hours by Claude: what to do, when, and why">
           <span className="pl-icon"><Icon.clock width="15" height="15" /></span><span className="label">Today's work</span>
         </div>}
+        {ED.studyTime !== false && <div className={'row home-row' + (screen === 'study' ? ' selected' : '')} onClick={() => onScreen('study')} title="How long you studied, from your Latent sessions: per day, per course and week">
+          <span className="pl-icon"><Icon.bookOpen width="15" height="15" /></span><span className="label">Study time</span>
+        </div>}
         <div className={'row home-row' + (screen === 'notes' ? ' selected' : '')} onClick={() => onScreen('notes')} title="Everything you have written, newest first">
           <span className="pl-icon"><Icon.notes width="15" height="15" /></span><span className="label">My notes</span>
         </div>

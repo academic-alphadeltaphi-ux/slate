@@ -7,14 +7,16 @@ import { kindIcon } from '../kinds.js'
 import GradeSim from './GradeSim.jsx'
 import { CoverageBars, usePlan, toggleTask } from './plan/PlanBits.jsx'
 import TaskSheet, { taskItem } from './TaskSheet.jsx'
-import { rowsFor, practiceRows } from '../todo.js'
+import { rowsFor, practiceRows, onPage, tickedIn } from '../todo.js'
+import { useTicked, tickAny } from './Tick.jsx'
 import More from './More.jsx'
 import { Ring, Meter, Track, Stack, Timeline, LoadStrip, testFlag as flagOf } from './Viz.jsx'
-import { standing, componentScore, neededFor } from '../grade.js'
+import { standing, componentScore, neededFor, lostPts } from '../grade.js'
 import { flaggedIn } from '../review.js'
 import { addDays, daysTo, localParts } from '../plan.js'
+import { fmtToronto } from '../toronto.js'
 import { parseProblemsBlock, findProblemsBlock, withScore, labelText, pairSets } from '../problems.js'
-import { useMyTasks, AddTask, toggleMyTask, removeMyTask } from './MyTasks.jsx'
+import { useMyTasks, AddTask, removeMyTask } from './MyTasks.jsx'
 import '../styles/screens.css'
 import '../styles/course.css'
 
@@ -36,7 +38,7 @@ import '../styles/course.css'
 const HUB_FILES = new Set(['Hub/_hub.json', 'Hub/_marks.json', 'Hub/_review.json', 'Hub/_study-queue.json', 'Hub/_plan.json', 'Hub/_problems.json'])
 const fmtDay = iso => (iso ? new Date(iso.slice(0, 10) + 'T12:00:00').toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric' }) : '')
 const fmtShort = iso => (iso ? new Date(iso.slice(0, 10) + 'T12:00:00').toLocaleDateString('en-CA', { month: 'short', day: 'numeric' }) : '')
-const fmt = iso => (iso ? new Date(iso).toLocaleString('en-CA', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '')
+const fmt = iso => (iso ? fmtToronto(iso, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '')
 const inDays = n => (n < 0 ? `${-n} days ago` : n === 0 ? 'today' : n === 1 ? 'tomorrow' : n < 14 ? `in ${n} days` : `in ${Math.round(n / 7)} weeks`)
 const plural = (n, s) => `${n} ${s}${n === 1 ? '' : 's'}`
 const TEST_HORIZON = 14
@@ -73,11 +75,12 @@ export default function CourseScreen({ courseKey, initialTerm, onOpen, onOpenSec
   // Ticking from the sheet writes through the same PUT /api/page the editor uses.
   const tick = async (m, t) => {
     try {
-      if (!(await toggleTask(m, t))) return
+      if (!(await toggleTask(m, t))) return false
       const flip = list => list.map(y => (y.key === t.key ? { ...y, done: !y.done } : y))
       patch(pl => pl ? { ...pl, meetings: pl.meetings.map(x => x.id !== m.id ? x : { ...x, before: flip(x.before) }), weeks: (pl.weeks || []).map(x => x.id !== m.id ? x : { ...x, work: flip(x.work) }) } : pl)
       refreshPlan()
-    } catch (e) { setNote(`Could not tick that: ${e.message}`) }
+      return true
+    } catch { return false }
   }
   const [titles, setTitles] = useState([])
   const [sheet, setSheet] = useState(null)
@@ -85,9 +88,14 @@ export default function CourseScreen({ courseKey, initialTerm, onOpen, onOpenSec
   useEffect(() => { api.titles().then(setTitles).catch(() => {}) }, [])
   // Your own tasks for this course (SPEC §20.32), ticked and deleted on their own page.
   const mine = useMyTasks(d?.course?.code ? [d.course.code] : [])
+  // Every row ticks where it lives (SPEC §20.74): a box on a Plan page there, your own task on its page, the rest — a
+  // hand-in done off Quercus, a test sat, a practice set, a task whose page is not written yet — in Hub/_ticked.json.
+  const ticked = useTicked()
   const tickRow = async r => {
-    if (r.type !== 'mine') return tick(r.meeting, r.task)
-    try { await toggleMyTask(r.raw); mine.reload() } catch (e) { setNote(`Could not tick that: ${e.message}`) }
+    if (onPage(r) && await tick(r.meeting, r.task)) return
+    const ok = await tickAny(r)
+    if (r.type === 'mine') mine.reload()
+    if (!ok) setNote('Could not tick that — try again in a moment.')
   }
   const removeRow = async r => { try { await removeMyTask(r.raw); mine.reload() } catch (e) { setNote(`Could not delete that: ${e.message}`) } }
   // Which term runs along the top. Defaults to the one the sidebar asked for, else the one you are in.
@@ -108,11 +116,12 @@ export default function CourseScreen({ courseKey, initialTerm, onOpen, onOpenSec
   const rows = useMemo(() => {
     if (!d) return []
     const ctx = { titles, links: d.links.items, general: d.general, courseUrl: d.course.url }
-    return rowsFor({ plan, hub: { deadlines: d.deadlines, review: { [courseKey]: d.review } }, tests: d.tests, today: d.today, now: d.now?.slice(11, 16) || null, courseKey, testHorizon: TEST_HORIZON, ctxFor: () => ctx, mine: mine.tasks, courses: [d.course] })
+    return rowsFor({ plan, hub: { deadlines: d.deadlines, review: { [courseKey]: d.review } }, tests: d.tests, today: d.today, now: d.now?.slice(11, 16) || null, courseKey, testHorizon: TEST_HORIZON, ctxFor: () => ctx, mine: mine.tasks, courses: [d.course], ticked })
       .map(r => (r.color ? r : { ...r, color: d.course.color }))
-  }, [d, plan, titles, courseKey, mine.tasks])
+  }, [d, plan, titles, courseKey, mine.tasks, ticked])
   // What is worth doing when there is time: the week's problem sets and guides, last week to next (SPEC §20.33).
-  const practice = useMemo(() => (d ? practiceRows({ weeks: d.problems?.weeks || [], course: d.course, today: d.today, curN: d.week?.n ?? null }) : []), [d])
+  // A set he ticked off is done with: it leaves the list like a ticked task.
+  const practice = useMemo(() => (d ? practiceRows({ weeks: d.problems?.weeks || [], course: d.course, today: d.today, curN: d.week?.n ?? null }).filter(r => !tickedIn(ticked, r.id)) : []), [d, ticked])
   // The next two weeks of this course, day by day (SPEC §20.64): its classes and everything it wants — Home's load strip,
   // kept to one course, so a heavy Monday is seen from the course as well as from the week.
   const courseLoad = useMemo(() => {
@@ -151,7 +160,7 @@ export default function CourseScreen({ courseKey, initialTerm, onOpen, onOpenSec
       : nc.date ? { n: nc.now ? 'now' : nc.inDays === 0 ? 'today' : nc.inDays, unit: nc.now || nc.inDays === 0 ? '' : nc.inDays === 1 ? 'day' : 'days', cap: `to ${dayName(nc.date)}'s ${String(nc.kind || 'class').toLowerCase()} · ${doneFirst} of ${first.length} prepared` }
       : { n: '—', cap: nc.why === 'reading week' ? 'reading week' : nc.why === 'between terms' ? 'between terms' : 'no class on the timetable' },
     test0 ? { n: test0.inDays, unit: test0.inDays === 1 ? 'day' : 'days', cap: `to ${String(test0.title).split(' · ')[0]} · ${fmtShort(test0.date)}` } : { n: '—', cap: 'no test dated yet' },
-    st?.best?.grade != null ? { n: st.best.grade.toFixed(0), unit: '%', cap: `mark so far · ${Math.round(st.best.weightKnown || 0)} % of the course marked` } : { n: '—', cap: c.grading ? 'nothing marked yet' : 'no marking scheme on file' },
+    st?.best?.grade != null ? { n: st.best.grade.toFixed(0), unit: '%', cap: `mark so far${st.best.bonus ? `, ${bonusPts(st.best.bonus)} % of it bonus` : ''} · ${Math.round(st.best.weightKnown || 0)} % of the course marked` } : { n: '—', cap: !c.grading ? 'no marking scheme on file' : st.best?.lost ? `no mark yet · ${lostPts(st.best.lost)} % lost to missed work` : 'nothing marked yet' },
   ]
 
   return (
@@ -171,7 +180,7 @@ export default function CourseScreen({ courseKey, initialTerm, onOpen, onOpenSec
             : <Prepare d={d} rows={first} onPick={pick} onTick={tickRow} go={go} />}
           <OnYourList d={d} rows={rest} onPick={pick} onTick={tickRow} go={go} onAdded={mine.reload} />
           <Holds d={d} onOpen={onOpen} onOpenWeek={onOpenWeek} />
-          <Practice d={d} rows={extra} onPick={pick} go={go} onOpenWeek={onOpenWeek} />
+          <Practice d={d} rows={extra} onPick={pick} onTick={tickRow} go={go} onOpenWeek={onOpenWeek} />
           <Announcements d={d} onOpen={onOpen} />
         </div>
         <aside className="cx-side">
@@ -304,7 +313,7 @@ function WeekWork({ d, rows, onPick, onTick, go }) {
 
 function CheckRow({ r, onPick, onTick, go }) {
   const s = r.set
-  const tickable = (r.type === 'prep' || r.type === 'mine' || r.type === 'week') && r.canTick
+  const tickable = !!r.canTick   // every row (SPEC §20.74)
   return (
     <li className={'cx-check-row' + (r.done ? ' done' : '')}>
       {tickable
@@ -335,7 +344,7 @@ function OnYourList({ d, rows, onPick, onTick, go, onAdded }) {
       {adding && <AddTask courses={[d.course]} defaultCourse={d.course.key} autoFocus onAdded={onAdded} onCancel={() => setAdding(false)} />}
       {open.length === 0 ? <p className="blank">Nothing else is wanted from this course yet.</p> : (
         <ul className="cx-rows">{shown.map(r => {
-          const tickable = (r.type === 'prep' || r.type === 'mine' || r.type === 'week') && r.canTick
+          const tickable = !!r.canTick   // every row (SPEC §20.74)
           return (
             <li key={r.id} className={'cx-row p-' + r.priority.level}>
               <span className={'cx-row-when' + (r.deadline && r.deadline.daysLeft <= 1 ? ' urgent' : '')}>
@@ -359,7 +368,7 @@ function OnYourList({ d, rows, onPick, onTick, go, onAdded }) {
 }
 
 // ---- practice: problem sets and guides, each with how far it has got --------------------------------------------------
-function Practice({ d, rows, onPick, go, onOpenWeek }) {
+function Practice({ d, rows, onPick, onTick, go, onOpenWeek }) {
   const w = d.thisWeek
   if (!rows.length) return null
   return (
@@ -371,7 +380,8 @@ function Practice({ d, rows, onPick, go, onOpenWeek }) {
         const where = r.type === 'practice' ? String(r.when).split(' · ')[0] : r.when
         return (
           <li key={r.id} className="cx-set">
-            <span className="cx-set-ic">{I(r.kindLabel === 'Guide' ? 'bookOpen' : 'pencil', { width: 15, height: 15 })}</span>
+            {/* ticked off, a set leaves the list (SPEC §20.74) */}
+            <button className={'todo-tick' + (r.done ? ' on' : '')} onClick={() => onTick(r)} title={r.done ? 'Not done after all' : 'Done with it'}><Icon.check width="12" height="12" /></button>
             <span className="cx-set-main">
               <button className="cx-set-title" onClick={() => onPick(r)} title="Open it on its own">{r.title}</button>
               <small>{[where, s?.says || r.kindLabel].filter(Boolean).join(' · ')}</small>
@@ -435,6 +445,9 @@ function ComingUp({ d, termData, onOpen }) {
     </section>)
 }
 
+// Bonus points as a reader says them: 4, 4.5, 0.43.
+const bonusPts = n => String(Math.round(n * 100) / 100)
+
 // What the mark is made of, as one bar: each part as wide as its weight, filled as far as it has been marked.
 function Mark({ c, today, onOpen, open, onToggle }) {
   const g = c.grading
@@ -444,7 +457,7 @@ function Mark({ c, today, onOpen, open, onToggle }) {
     const s = componentScore(x, scheme, scores)
     const next = (x.items || []).find(i => i.date && i.date >= today && scores[x.key]?.[i.key] == null)
     return {
-      key: x.key, label: x.label, weight: scheme.weights[x.key], filled: s.total ? Math.min(s.known, s.total) / s.total : 0,
+      key: x.key, label: x.label, weight: scheme.weights[x.key], filled: s.part ?? (s.total ? Math.min(s.known, s.total) / s.total : 0),
       note: s.known ? `${Math.min(s.known, s.total)} of ${s.total} marked` : next ? `first ${fmtShort(next.date)}` : x.many ? 'as they come' : '',
     }
   })
@@ -458,15 +471,16 @@ function Mark({ c, today, onOpen, open, onToggle }) {
       <h2><span className="grow">Your mark</span><button className="link" onClick={() => onOpen('Hub/Today/Grades.md')}>Every course</button></h2>
       <div className="cx-mark-now">
         {st.best?.grade == null
-          ? <b className="none">Nothing marked yet</b>
+          ? <b className="none">{st.best?.lost ? 'No mark yet' : 'Nothing marked yet'}</b>
           : <><b>{st.best.grade.toFixed(1)}<small>%</small></b>{st.letter && <span className="sim-letter">{st.letter}</span>}</>}
         <span>{Math.round(st.best?.weightKnown || 0)}% of the course marked</span>
       </div>
       <Stack parts={parts} />
-      {(g.schemes.length > 1 || bonus.length > 0 || mine > 0 || tg || c.overridden?.length > 0) && (
+      {(g.schemes.length > 1 || bonus.length > 0 || mine > 0 || st.best?.lost || tg || c.overridden?.length > 0) && (
         <p className="cx-mark-note">{[
           g.schemes.length > 1 && `Counted two ways — ${g.schemes.map(s => s.name).join(' or ')} — and the better one is used.`,
-          ...bonus.map(b => `${b.label} adds up to ${Math.round(b.bonus * 100)}% on top.`),
+          ...bonus.map(b => { const v = componentScore(b, scheme, scores).value, max = Math.round(b.bonus * 100); return v ? `Includes ${bonusPts(b.bonus * v)}% of bonus earned so far from ${b.label}, out of ${max}%.` : `${b.label} adds up to ${max}% on top.` }),
+          st.best?.lost && `${g.components.filter(x => componentScore(x, scheme, scores).lost).map(x => x.label).join(' and ')} you missed have cost ${lostPts(st.best.lost)}% of the course.`,
           mine > 0 && `Counts ${mine === 1 ? 'a mark' : `${mine} marks`} you entered yourself.`,
           c.overridden?.length > 0 && `Quercus has since marked ${c.overridden.length === 1 ? 'one' : c.overridden.length} of yours; its mark counts.`,
           tg && (tg.need === Infinity ? `Your ${tg.pct}% is out of reach.` : tg.need === 0 ? `Your ${tg.pct}% is locked in.` : `For your ${tg.pct}%: ${tg.need.toFixed(0)}% on the rest.`),
@@ -571,9 +585,8 @@ const Row = ({ icon, title, small, when, whenClass = '', bar = null, onClick, cl
 const sheetOf = (r, ctx, today, onTick, onDelete) => (r.type === 'mine'
   ? { ...r, onToggle: () => onTick(r), onDelete: () => onDelete(r) }
   : r.type === 'prep' || r.type === 'in-class'
-  ? { ...taskItem(r.task, r.meeting, ctx, today, r.next), onToggle: r.canTick ? () => onTick(r) : null }
-  : r.type === 'week' ? { ...r, onToggle: r.canTick ? () => onTick(r) : null }
-  : { ...r, onToggle: null })
+  ? { ...taskItem(r.task, r.meeting, ctx, today, r.next), canTick: true, done: r.done, onToggle: () => onTick(r) }
+  : { ...r, onToggle: () => onTick(r) })
 
 function Sheets({ d, onOpen, onConfirm }) {
   const w = d.thisWeek

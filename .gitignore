@@ -17,3 +17,20 @@ setup-downloads/
 # the optional study set (SPEC §21.16): its work folders, and the skill once a copy installs it
 study-set-work/
 .claude/skills/study-set-pro/
+
+# added 2026-11-03: these were only in .git/info/exclude,
+# which a clone doesn't get, so the server's copy would see them as untracked
+.claude/worktrees/
+.claude/checkpoints/
+.claude/mailbox/
+.claude/routines/.state/
+.claude/scheduled_tasks.lock
+.claude/scheduled_tasks.json
+.claude/agent-registry.json
+.claude/agent-memory-local
+.claude/first-run
+.claude/assistant-daemon-state.json
+.claude/settings.local.json
+__pycache__/
+*.pyc
+.venv/

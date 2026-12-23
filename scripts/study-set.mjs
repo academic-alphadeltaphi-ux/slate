@@ -23,6 +23,7 @@ import { pathToFileURL } from 'node:url'
 import { REPO, notesRoot } from './lib/root.mjs'
 import { COURSES, weeks, localStamp } from './lib/terms.mjs'
 import { newId } from '../server/format.js'
+import { electronCommand } from './lib/platform.mjs'
 
 const args = process.argv.slice(2)
 const cmd = args[0]
@@ -361,7 +362,8 @@ function render(jobs) {
   fs.writeFileSync(manifest, JSON.stringify({ jobs }))
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE
   return new Promise((resolve, reject) => {
-    const child = spawn(electronBin(), [path.join(REPO, 'scripts', 'study-set-render.cjs'), manifest], { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+    const launch = electronCommand(electronBin(), [path.join(REPO, 'scripts', 'study-set-render.cjs'), manifest], { env })   // xvfb-run on a Linux server (SPEC §20.89)
+    const child = spawn(launch.cmd, launch.args, { cwd: REPO, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
     let out = '', err = ''
     const timer = setTimeout(() => { child.kill(); reject(new Error('the renderer ran past ten minutes and was stopped')) }, 600000)
     child.stdout.on('data', d => { out += d }); child.stderr.on('data', d => { err += d })

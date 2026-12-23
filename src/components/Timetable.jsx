@@ -1,6 +1,7 @@
 import { useMemo } from 'react'
 import { Icon } from './Icons.jsx'
 import { weekdayOf, shortIso, relDay } from '../plan.js'
+import { span as hoursFrom } from '../dayplan.js'
 import { LoadStrip } from './Viz.jsx'
 import '../styles/timetable.css'
 
@@ -101,9 +102,11 @@ export default function Timetable({ days, plan, today, now, onPick, load = null,
 // without leaving the page. Glass, because it is chrome you look past to the timetable underneath.
 // `past`: the class has met — the sheet then asks whether the student was there (SPEC §22), and a No becomes catch-up work
 // in the morning. `attendance` is his answer so far; `onAttend(m, true|false|null)` records it.
-export function ClassSheet({ m, onClose, onOpen, onToggle, past = false, ahead = false, attendance = null, onAttend = null }) {
+// `clock`: his own, away from Toronto's (SPEC §20.138); the class's hours are then said on both.
+export function ClassSheet({ m, clock = null, onClose, onOpen, onToggle, past = false, ahead = false, attendance = null, onAttend = null }) {
   if (!m) return null
-  const where = m.announced?.where || m.where
+  const where = m.announced?.where || m.where, hours = `${m.announced?.start || m.start}–${m.announced?.end || m.end}`
+  const his = clock?.shift ? hoursFrom(MIN(m.announced?.start || m.start) + clock.shift, MIN(m.announced?.end || m.end) + clock.shift) : null
   return (
     <div className="cs-scrim" onClick={onClose}>
       <div className="cs" onClick={e => e.stopPropagation()} role="dialog" aria-label={`${m.course} ${m.kind}`}>
@@ -111,7 +114,7 @@ export function ClassSheet({ m, onClose, onOpen, onToggle, past = false, ahead =
         <div className="cs-head" style={{ '--c': m.color }}>
           <span className="tag" style={{ '--c': m.color }}>{m.course}</span>
           <h2>{m.kind}</h2>
-          <p>{weekdayOf(m.date)} {shortIso(m.date)} · {m.announced?.start || m.start}–{m.announced?.end || m.end}{where ? ` · ${where}` : ''}</p>
+          <p>{weekdayOf(m.date)} {shortIso(m.date)} · {his ? `${his} ${clock.city} time (${hours} Toronto)` : hours}{where ? ` · ${where}` : ''}</p>
           {m.topic?.text && <p className="cs-topic">{m.topic.text}</p>}
         </div>
         {m.cancelled ? <p className="cs-off">Cancelled — {m.cancelled}</p> : (
@@ -120,7 +123,7 @@ export function ClassSheet({ m, onClose, onOpen, onToggle, past = false, ahead =
             {!m.before?.length ? <p className="blank">Nothing to do first.</p> : (
               <ul className="cs-todo">{m.before.map((t, i) => (
                 <li key={i} className={t.done ? 'done' : ''}>
-                  <input type="checkbox" checked={!!t.done} disabled={!!t.pending} onChange={() => onToggle?.(m, t)} />
+                  <input type="checkbox" checked={!!t.done} onChange={() => onToggle?.(m, t)} />
                   <span className="cs-todo-text">{String(t.text).replace(/\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g, (_, a, b) => (b || a).split('/').pop())}</span>
                   {t.kind && <span className="pill">{t.kind}</span>}
                 </li>))}</ul>)}

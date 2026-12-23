@@ -19,7 +19,20 @@ const os = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 
-const say = o => process.stdout.write(JSON.stringify(o) + '\n')
+// As in print-pages.cjs (SPEC §20.106): once scripts/study-set.mjs is gone, a write to its pipe fails with EPIPE as an
+// 'error' event, which Electron would show as a modal error box with the process hung behind it. A failed write, or a
+// parent that is gone (checked every 2 s), means nobody reads us: stop writing and exit.
+let piped = true, quitting = false
+const say = o => { if (piped) process.stdout.write(JSON.stringify(o) + '\n') }
+const orphan = () => { piped = false; if (quitting) return; quitting = true; setTimeout(() => app.exit(1), 100) }
+process.stdout.on('error', orphan); process.stderr.on('error', orphan)
+const PARENT = process.ppid
+const parentGone = () => {
+  if (PARENT <= 1) return false
+  if (process.ppid !== PARENT) return true
+  try { process.kill(PARENT, 0); return false } catch (e) { return e.code === 'ESRCH' }
+}
+setInterval(() => { if (parentGone()) orphan() }, 2000).unref()
 const manifestPath = process.argv.slice(1).reverse().find(a => a.endsWith('.json'))
 let manifest = null
 try { manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) } catch (e) { say({ i: -1, ok: false, error: 'cannot read the manifest: ' + (e && e.message) }); process.exit(2) }
@@ -177,7 +190,7 @@ window.ready = true
 const RUN = { report, pdf, png, pdfpages }
 app.whenReady().then(async () => {
   const jobs = Array.isArray(manifest.jobs) ? manifest.jobs : []
-  for (let i = 0; i < jobs.length; i++) {
+  for (let i = 0; i < jobs.length && !quitting; i++) {
     const job = jobs[i], fn = RUN[job.kind]
     const win = newWindow()
     try {

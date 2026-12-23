@@ -2,6 +2,7 @@
 // See SPEC.md §4. The frontmatter header is preserved byte for byte unless explicitly replaced.
 import matter from 'gray-matter'
 import crypto from 'node:crypto'
+import { stampOf } from '../src/toronto.js'
 
 const ANCHOR_LINE = /^<!-- slate:block ([a-z0-9]{6}) -->[ \t]*$/
 const FM_HEADER = /^---\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/
@@ -69,10 +70,5 @@ export const TASK_RE = /^[-*] \[( |x|X)\] (.*)$/gm
 // → [{ done, text, line }], `line` = 0-based line number in `md`.
 export const parseTasks = md => { const s = String(md || ''); return [...s.matchAll(TASK_RE)].map(m => ({ done: m[1] !== ' ', text: m[2], line: s.slice(0, m.index).split('\n').length - 1 })) }
 
-// Local time with offset, e.g. 2026-09-08T16:02:11-04:00
-export const isoNow = (d = new Date()) => {
-  const off = -d.getTimezoneOffset(), sign = off >= 0 ? '+' : '-'
-  const pad = n => String(Math.abs(n)).padStart(2, '0')
-  const local = new Date(d.getTime() + off * 60000).toISOString().slice(0, 19)
-  return `${local}${sign}${pad(Math.trunc(off / 60))}:${pad(off % 60)}`
-}
+// Toronto time with Toronto's offset, e.g. 2026-09-08T16:02:11-04:00 — the course's clock, not the Mac's (SPEC §20.76).
+export const isoNow = (d = new Date()) => stampOf(d)

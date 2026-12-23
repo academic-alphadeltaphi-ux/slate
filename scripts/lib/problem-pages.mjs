@@ -16,9 +16,11 @@ import { execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { COURSES, weeks, localStamp, todayIso } from './terms.mjs'
 import { pageRel, readProblemsPage, readJson, writeAtomic, sha1, patchFrontmatterRaw } from './problems.mjs'
-import { problemPlace, problemPageRel, docRole, setKey, labelText } from '../../src/problems.js'
+import { problemPlace, problemPageRel, docRole, setKey, labelText, identityText, classSetFor, classNamed } from '../../src/problems.js'
 import { parsePage, joinPage, newId } from '../../server/format.js'
 import { acquireLock } from './brain.mjs'
+import { WHICH_CLASS } from './move.mjs'
+import { partFor } from './brief.mjs'
 
 const REPO = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 export const REGISTRY = root => path.join(root, 'Hub', '_problem-pages.json')
@@ -108,6 +110,30 @@ async function sourceOf(root, job, book) {
   return { kind: 'doc', pdf, n: place.n, after: null, doc: { title, rel: doc.rel }, solutions: await solutionsFor(doc), selfSolved: docRole(title) === 'solutions' }
 }
 
+// Which class the page is for (SPEC §20.92), the first answer wins: the document the question is cut from; the document
+// the row names (an announcement's own for:, else the class its words set this problem for; any other page of the week's
+// for:); a set named after its class (`Tutorial 3 · Q2`); else the course's default for a problem (partFor: the tutorial
+// in a course with a lecture and a tutorial). A textbook problem set in an announcement has no document of its own.
+const forOf = fm => (WHICH_CLASS.includes(fm?.for) ? fm.for : null)
+const forOfPage = async abs => { const t = await readText(abs); return t === null ? null : forOf(parsePage(t).frontmatter) }
+async function problemFor(root, job, info) {
+  if (job.src.kind === 'doc') { const f = await forOfPage(path.join(root, job.src.doc.rel)); if (f) return f }
+  const title = wikiTitle(job.row.src)
+  if (title) {
+    const ann = await readText(path.join(root, job.courseKey, 'Announcements', 'Announcements', title + '.md'))
+    if (ann !== null) {
+      const pg = parsePage(ann)
+      const f = forOf(pg.frontmatter) || classSetFor(pg.blocks.map(b => b.md).join('\n\n'), job.row.label)
+      if (f) return f
+    } else {
+      const doc = await findDoc(root, job.weekRel, title)
+      const f = doc && await forOfPage(doc.abs)
+      if (f) return f
+    }
+  }
+  return classNamed(identityText(job.row.label)) || partFor(info, 'Problems')
+}
+
 // ---- the page --------------------------------------------------------------------------------------------------------
 const nameOfWeek = w => w.label.replace(/\s*\(.*\)$/, '')
 function headBlock(job, src, crop) {
@@ -176,7 +202,7 @@ async function writePage(root, job, src, crop, reg, { dry }) {
       await writeAtomic(abs, joinPage(page))
       await writeAtomic(abs.replace(/\.md$/, '.blocks.json'), JSON.stringify(side, null, 2) + '\n')
     }
-    Object.assign(entry, { head: sha1(head), solution: sha1(solMd), solutionId: solId, y: solY, kind: fm.solution })
+    Object.assign(entry, { head: sha1(head), solution: sha1(solMd), solutionId: solId, y: solY, kind: fm.solution, ...(fm.for ? { for: fm.for } : {}) })
     changed = created = true
   } else {
     const pg = parsePage(old)
@@ -189,7 +215,13 @@ async function writePage(root, job, src, crop, reg, { dry }) {
     let refold = false
     if (si >= 0 && blocks[si].md !== solMd && sha1(blocks[si].md) === entry.solution) { blocks[si] = { id: blocks[si].id, md: solMd }; entry.solution = sha1(solMd); changed = true; refold = kindNow !== entry.kind }
     let frontmatterRaw = pg.frontmatterRaw
-    if (pg.frontmatter?.solution !== fm.solution) { frontmatterRaw = patchFrontmatterRaw(pg.frontmatterRaw || '', { solution: fm.solution }); changed = true }
+    const patch = {}
+    if (pg.frontmatter?.solution !== fm.solution) patch.solution = fm.solution
+    // The class is the script's while the page's for: is the one it last wrote, or both are absent: a for: set by hand, by
+    // `brain.mjs part` or by a run is never touched, and a line deleted after the script wrote it stays deleted (§20.92).
+    const forNow = pg.frontmatter?.for ?? null
+    if (job.for && job.for !== forNow && forNow === (entry.for ?? null)) { patch.for = job.for; entry.for = job.for }
+    if (Object.keys(patch).length) { frontmatterRaw = patchFrontmatterRaw(pg.frontmatterRaw || '', patch); changed = true }
     if (changed && !dry) {
       await writeAtomic(abs, joinPage({ frontmatterRaw, blocks }))
       // A solution that has just become something to read folds again, with the pill saying what it is; a pill he has
@@ -283,10 +315,7 @@ export async function build(root, { course = null, week = null, force = false, d
         const haveQ = exists(path.join(root, rel.replace(/\.md$/, '.assets'), 'question.png'))
         // Cut again only when there is nothing yet, the source changed, or --force; a page already cut is left alone.
         job.needsCut = (job.src.kind === 'book' || job.src.kind === 'doc') && !job.manual && (force || !haveQ || entry?.source !== path.relative(root, job.src.pdf))
-        if (job.src.kind === 'doc') {
-          const docMd = await readText(path.join(root, job.src.doc.rel))
-          job.for = /^for:\s*"?(lecture|tutorial|both)"?/m.exec(docMd || '')?.[1] || null
-        }
+        job.for = await problemFor(root, job, info)
         jobs.push(job)
       }
       if (!jobs.length) continue

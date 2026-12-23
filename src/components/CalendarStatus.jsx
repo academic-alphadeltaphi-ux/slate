@@ -11,7 +11,7 @@ const when = iso => { const d = new Date(iso); return Number.isNaN(d.getTime()) 
 export function statusOf(c) {
   if (!c) return { cls: 'muted', text: 'Calendar unavailable.' }
   const s = c.sync
-  if (!s) return { cls: 'muted', text: 'Not synced yet — the 07:10 pass pushes tests, deadlines and tutorials to Google Calendar.' }
+  if (!s) return { cls: 'muted', text: 'Not synced yet — the morning run pushes tests, deadlines and tutorials to Google Calendar.' }
   if (!s.ok) return { cls: 'danger', text: `Last calendar sync failed${s.at ? ' ' + when(s.at) : ''}: ${s.note || (s.failed || []).map(f => `${f.op} ${f.tag}`).join(', ') || 'unknown error'}` }
   const mine = (c.events || []).filter(e => !e.slate).length
   const bits = [`Synced ${when(s.at)}`]

@@ -1,7 +1,8 @@
 // Client helpers for recognised handwriting (SPEC §20.9), kept out of Canvas so its edits stay small: hit-testing
 // ink for the right-click, the context-menu items, the ink-to-text block, and the card's relative time.
-import { hitStroke, strokeBounds } from './ink.js'
+import { hitStroke, strokeBounds, isWriting } from './ink.js'
 import { hasText, isStale } from './inkhash.js'
+import { TZ } from './toronto.js'
 
 // The same frame math as Canvas.inkFrame: ink with a parent is translated to the parent and scaled by
 // parent.w / parentW. null when the parent is not laid out (collapsed, gone).
@@ -10,7 +11,7 @@ export const frameOf = (el, pos) => {
   const p = pos.get(el.parent); if (!p) return null
   return { off: { x: p.x, y: p.y }, k: el.parentW && typeof p.w === 'number' ? p.w / el.parentW : 1 }
 }
-const isPen = s => s && s.tool !== 'highlighter' && Array.isArray(s.points) && s.points.length > 0
+const isPen = isWriting   // highlighter marks and shapes are not writing (SPEC §20.82)
 export const penStrokesOf = el => (el?.strokes || []).filter(isPen)
 
 // The topmost ink element with writing under a page point (last drawn wins), within `radius` page px of a pen
@@ -67,5 +68,5 @@ export function textBlockFromInk(el, frame) {
 export const ago = (iso, now = Date.now()) => {
   const t = new Date(iso).getTime(); if (!iso || Number.isNaN(t)) return ''
   const m = Math.round((now - t) / 60000)
-  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: TZ })
 }

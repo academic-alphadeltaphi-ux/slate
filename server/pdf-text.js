@@ -4,7 +4,7 @@
 //
 // Cache format (the first line is the key; `[page N]` blocks follow, one per page, empty pages included so the
 // numbering stays aligned with the PDF; a failed extraction records `pages=0 error=…` so a broken file is not
-// retried every boot — a changed mtime or size retries it):
+// retried every boot — a changed mtime or size retries it, and so does OCR for `OCR unavailable`, SPEC §20.131):
 //   [slate pdf-text v2 mtime=1757374560000 size=743825 pages=16 ocr=vision]
 //   [page 1]
 //   Chapter 1: Introduction
@@ -13,6 +13,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { atomicWrite } from './fs.js'
@@ -86,9 +87,6 @@ export async function extract(absPdf, { timeoutMs = 60000 } = {}) {
   } finally { clearTimeout(timer); await task.destroy().catch(() => { }) }
 }
 
-// Cached text, or extract + write. `write:false` for a dry run. Never throws on a bad PDF: returns `error` and
-// (when writing) records it in the cache header so the file is not retried on every boot. `force` ignores a
-// valid cache. Result: { pages: string[], cached: bool, error: string|null, mtime, size }.
 // ---- the quality gate ---------------------------------------------------------------------------
 // A PDF can carry a text layer that is present, non-empty, and complete nonsense. FCS298's assigned chapter is
 // one: a clean scan whose every page claims a single Helvetica/WinAnsi font and decodes to line noise. pdfjs
@@ -97,6 +95,11 @@ export async function extract(absPdf, { timeoutMs = 60000 } = {}) {
 // for symbol soup, high for prose. Measured over FCS298's 15 sidecars on 2026-09-18: the broken chapter scores
 // 0.487, the next-worst *good* file 0.838, the rest 0.846-0.954. 0.65 sits in that empty band.
 export const WORDISH_MIN = 0.65
+// A stack of images — a scan with no text layer, screenshots merged into a PDF (ECO208's Williamson, 2026-10-07) —
+// extracts as pages with no words at all. `wordish` calls that "too little to judge", which is right for one cover page
+// and wrong for thirty-four empty ones: two pages or more averaging under 40 characters each go to OCR too.
+const denseLen = t => String(t || '').replace(/\s/g, '').length
+export const imageOnly = pages => Array.isArray(pages) && pages.length >= 2 && denseLen(pages.join('')) < 40 * pages.length
 export function wordish(text) {
   const t = String(text || '')
   const dense = t.replace(/\s/g, '').length
@@ -106,50 +109,109 @@ export function wordish(text) {
   return inWords / dense
 }
 
+const readable = pages => wordish(pages.join('\n')) >= WORDISH_MIN && !imageOnly(pages)
+// What a cache is worth, of the parsed file or of the one about to be written (SPEC §20.131).
+const MISSING = 'OCR unavailable'                 // the machine that wrote it has no OCR; every other error is about the file
+const OCR_SAID = /\bOCR (?:found|did|failed)\b/   // OCR ran, and this is what it concluded
+const hasWords = c => !c.error && (!!c.ocr || readable(c.pages))
+const wantsOcr = c => (c.error ? c.error.includes(MISSING) : !hasWords(c))
+const noWords = c => !hasWords(c) && !OCR_SAID.test(c.error || '')
+
 const run = promisify(execFile)
 // fileURLToPath, not URL.pathname: this repo lives under "Claude OS" and pathname keeps the %20.
 const OCR_PY = () => path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'scripts', 'ocr-pdf.py')
 const OCR_VENV = () => process.env.SLATE_OCR_PYTHON || path.join(os.homedir(), '.local/share/slate/venv/bin/python')
 
 // macOS Vision OCR of every page, used only when the embedded layer fails the gate. ~1s/page, so this is never
-// on a request path — see the `ocr` option on textFor. → string[] | null (null when the toolchain is absent).
-export async function ocrExtract(absPdf, { timeoutMs = 600000 } = {}) {
+// on a request path — see the `ocr` option on textFor. → string[] | null (null when the toolchain is absent) | PAUSED.
+// `until` (ms): stop after the page being read at that moment (SPEC §20.133). The pages read so far wait in the system's
+// temporary folder under `key` (this PDF, this version), and the next call goes on from there. `graceMs`: what the page being
+// read then may still take before the OCR is stopped. A stop says little about the file, since the timer counts the hours a
+// closed Mac slept: it is tried again at the next calls, and the third stop in a row with no page read is the file's.
+const PAUSED = Symbol('paused')
+export async function ocrExtract(absPdf, { timeoutMs = 600000, until = null, key = '', graceMs = 120000 } = {}) {
+  const part = until === null ? null : path.join(os.tmpdir(), 'slate-ocr', createHash('sha1').update(`${absPdf}\n${key}`).digest('hex') + '.json')
+  const before = part ? await fs.readFile(part, 'utf8').then(JSON.parse).catch(() => null) : null, done = Array.isArray(before?.pages) ? before.pages : []
+  const wait = async o => { await fs.mkdir(path.dirname(part), { recursive: true }).then(() => fs.writeFile(part, JSON.stringify(o), { mode: 0o600 })).catch(() => { }); return PAUSED }
+  const left = part ? Math.max(0, Math.ceil((until - Date.now()) / 1000)) : 0
+  const limits = part ? ['--pages', `${done.length + 1}-99999`, '--seconds', String(left)] : []
   try {
-    const { stdout } = await run(OCR_VENV(), [OCR_PY(), absPdf], { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true })
+    const { stdout } = await run(OCR_VENV(), [OCR_PY(), absPdf, ...limits], { timeout: part ? left * 1000 + graceMs : timeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true })
     const out = JSON.parse(stdout)
     if (out.error || !Array.isArray(out.pages)) return null
-    return out.pages.map(p => normalize(p.text || ''))
-  } catch { return null }        // no venv, no Vision, a timeout: the embedded text stands and the header says why
+    const pages = [...done, ...out.pages.map(p => normalize(p.text || ''))]
+    if (part && pages.length < (out.total ?? pages.length)) return wait({ pages })
+    if (part) await fs.rm(part, { force: true })
+    return pages
+  } catch (e) {
+    if (part && e.killed && (before?.stops || 0) < 2) return wait({ pages: done, stops: (before?.stops || 0) + 1 })
+    // no venv, no Vision, a timeout: the embedded text stands and the header says why. A SIGTERM that is not our timeout's is
+    // the session ending: nothing was learnt about the file.
+    return e.signal === 'SIGTERM' && !e.killed ? PAUSED : null
+  }
 }
 
-export async function textFor(absPdf, { write = true, force = false, ocr = false } = {}) {
+// Can this machine OCR at all? The same imports ocr-pdf.py needs, once per process: a python without Vision (the Linux
+// server may have one) is a machine without OCR. Asked only when a cache or a failed OCR raises the question.
+const ready = new Map()
+export function ocrReady(py = OCR_VENV()) {
+  if (!ready.has(py)) ready.set(py, run(py, ['-c', 'import fitz, Vision, Quartz'], { timeout: 60000, windowsHide: true }).then(() => true, () => false))
+  return ready.get(py)
+}
+
+// Cached text, or extract + write. `write:false` for a dry run. Never throws on a bad PDF: returns `error` and
+// (when writing) records it in the cache header so the file is not retried on every boot. `force` ignores a
+// valid cache. Result: { pages: string[], cached: bool, error: string|null, mtime, size, ocr, quality }.
+// `until` (ms): a PDF that would still need reading then is left as it is, `paused: true` and an error saying so.
+export async function textFor(absPdf, { write = true, force = false, ocr = false, until = null } = {}) {
   const st = await fs.stat(absPdf), mtime = Math.round(st.mtimeMs), size = st.size
-  if (!force) {
-    const c = parse(await fs.readFile(cachePath(absPdf), 'utf8').catch(() => ''))
-    if (c && c.version === CACHE_VERSION && c.mtime === mtime && c.size === size) {
+  const parsed = parse(await fs.readFile(cachePath(absPdf), 'utf8').catch(() => '')), c = parsed?.version === CACHE_VERSION ? parsed : null
+  const fromCache = () => ({ pages: c.pages, cached: true, error: c.error, mtime, size, ocr: c.ocr, quality: wordish(c.pages.join('\n')) })
+  if (!force && c) {
+    // Within a millisecond is the same file (SPEC §20.119): Drive keeps whole milliseconds and a PDF fetched from Quercus a
+    // fraction, so the Mac's copy and the server's rounded 1 ms apart and each rewrote the other's cache every day. Whole
+    // milliseconds on both sides: a raw mtimeMs carries float noise at the edge (…204.99999 for a file set to …205).
+    if (Math.abs(c.mtime - mtime) <= 1 && c.size === size) {
       // A cache written by a reader that did not want OCR (the app's doc-index, the ask context builder — both
       // take the default ocr:false) is still a valid v2 cache, so without this the batch pass sees a cache hit
       // and the gate never runs: the app silently clobbers an OCR'd sidecar and nothing but --force brings it
       // back. A hit only counts if it already carries OCR, or its text passes the gate, or we are not asking.
-      const q = wordish(c.pages.join('\n'))
-      if (!ocr || c.ocr || c.error || q >= WORDISH_MIN) return { pages: c.pages, cached: true, error: c.error, mtime, size, ocr: c.ocr, quality: q }
+      // An error is final, but `OCR unavailable` only on a machine that has none either (SPEC §20.131).
+      if (!ocr || !wantsOcr(c) || (c.error && !(await ocrReady()))) return fromCache()
     }
   }
+  const paused = () => ({ ...(c ? fromCache() : { pages: [], cached: false, mtime, size, ocr: null, quality: 1 }), error: 'not read yet: left for the next pass', paused: true })
+  if (until !== null && Date.now() >= until) return paused()
   let pages = [], error = null, ocrEngine = null
   try { pages = await extract(absPdf) } catch (e) { error = e?.message || String(e) }
   // The gate. Off by default: textFor runs on request paths (doc-index, the ask context builder) where a
   // ten-second OCR would be felt, so only the batch pass (scripts/pdf-text.mjs) asks for it.
   if (ocr && !error) {
-    const score = wordish(pages.join('\n'))
-    if (score < WORDISH_MIN) {
-      const got = await ocrExtract(absPdf)
+    const score = wordish(pages.join('\n')), images = imageOnly(pages)
+    if (images || score < WORDISH_MIN) {
+      const got = await ocrExtract(absPdf, { until, key: `${mtime} ${size}` })
+      if (got === PAUSED) return paused()
       const better = got && wordish(got.join('\n'))
-      if (got && better > score) { pages = got; ocrEngine = 'vision' }
-      else if (!got) error = `text layer unreadable (wordish ${score.toFixed(2)}) and OCR unavailable — run bin/install-ocr.sh`
-      else error = `text layer unreadable (wordish ${score.toFixed(2)}); OCR did no better (${better.toFixed(2)})`
+      // no layer at all: any words OCR finds are better than none; a bad layer: OCR has to read more like prose
+      if (got && (images ? denseLen(got.join('')) > denseLen(pages.join('')) : better > score)) { pages = got; ocrEngine = 'vision' }
+      else if (!got) {
+        const why = (await ocrReady()) ? 'OCR failed on it' : `${MISSING} — run bin/install-ocr.sh`
+        error = `${images ? `no text layer (${pages.length} pages of images)` : `text layer unreadable (wordish ${score.toFixed(2)})`} and ${why}`
+      }
+      else error = images ? `no text layer (${pages.length} pages of images), and OCR found no words either` : `text layer unreadable (wordish ${score.toFixed(2)}); OCR did no better (${better.toFixed(2)})`
     }
   }
-  if (write) await atomicWrite(cachePath(absPdf), serialize({ mtime, size, pages, error, ocr: ocrEngine }))
+  const next = { pages, error, ocr: ocrEngine }
+  // Words are never replaced by the lack of them (SPEC §20.131): the server cannot read a scan the Mac has read. The cache has
+  // to be about this PDF: the same size (a copy restamped), or a newer one than this copy. Else it is another document's.
+  if (c && hasWords(c) && !hasWords(next) && (c.size === size || c.mtime > mtime)) {
+    // OCR ran here and had nothing better: the words take this PDF's mtime, or every run would try the same OCR again
+    if (write && c.size === size && OCR_SAID.test(error || '')) await atomicWrite(cachePath(absPdf), serialize({ mtime, size, pages: c.pages, ocr: c.ocr }))
+    return fromCache()
+  }
+  // A cache with no words is as old as its PDF, so the assets copy (rclone --update: newer wins) prefers one with words,
+  // whichever machine wrote last.
+  if (write) await atomicWrite(cachePath(absPdf), serialize({ mtime, size, ...next }), noWords(next) ? { at: mtime } : {})
   return { pages, cached: false, error, mtime, size, ocr: ocrEngine, quality: wordish(pages.join('\n')) }
 }
 // Measured 2026-09-09 (M-series, Node 24.14, pdfjs 6.3.289): 16-page deck 66 ms, 24-page study sheet 144 ms,

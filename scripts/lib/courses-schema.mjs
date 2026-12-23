@@ -49,6 +49,8 @@ export function check(doc) {
       if (m?.start && m?.end && m.start >= m.end) bad(w, 'ends before it starts')
       if (!KINDS.includes(m?.kind)) bad(`${w}.kind`, `must be one of ${KINDS.join(', ')}`)
       if (m?.where !== undefined && typeof m.where !== 'string') bad(`${w}.where`, 'must be text (the room)')
+      // a room that changes with the term (SPEC §20.113): { '<term name>': '<room>' }
+      if (m?.whereIn !== undefined && (!m.whereIn || typeof m.whereIn !== 'object' || Array.isArray(m.whereIn) || Object.entries(m.whereIn).some(([t, r]) => !/^(Fall|Winter|Summer) \d{4}$/.test(t) || typeof r !== 'string'))) bad(`${w}.whereIn`, 'must map a term name ("Winter 2027") to its room')
     })
     if (c.tutorialLag !== undefined && c.tutorialLag !== 1) bad(`${at}.tutorialLag`, 'is either 1 (the tutorial works through the previous week\'s lecture) or left out')
     if (c.tests !== undefined) {
@@ -79,10 +81,11 @@ export function check(doc) {
           else { try { new RegExp(comp.match, 'i') } catch (e) { bad(`${x}.match`, `is not a valid pattern (${e.message})`) } }
           if (comp?.items !== undefined) {
             if (!Array.isArray(comp.items)) bad(`${x}.items`, 'must be a list')
-            else comp.items.forEach((it, j) => { const y = `${x}.items[${j}]`; if (typeof it?.key !== 'string' || !it.key) bad(`${y}.key`, 'is missing'); if (typeof it?.label !== 'string' || !it.label) bad(`${y}.label`, 'is missing'); if (it?.date !== undefined && !ISO.test(it.date)) bad(`${y}.date`, 'must be YYYY-MM-DD') })
+            else comp.items.forEach((it, j) => { const y = `${x}.items[${j}]`; if (typeof it?.key !== 'string' || !it.key) bad(`${y}.key`, 'is missing'); if (typeof it?.label !== 'string' || !it.label) bad(`${y}.label`, 'is missing'); if (it?.date !== undefined && !ISO.test(it.date)) bad(`${y}.date`, 'must be YYYY-MM-DD'); if (it?.missed !== undefined && typeof it.missed !== 'boolean') bad(`${y}.missed`, 'must be true or false (true: a test not sat and not made up, a 0 — SPEC §20.86)'); if (it?.weight !== undefined && !(typeof it.weight === 'number' && it.weight > 0)) bad(`${y}.weight`, 'must be a positive number (how much this item weighs beside the others of its component — SPEC §20.114)') })
           }
           for (const k of ['dropLowestFraction', 'bonus']) if (comp?.[k] !== undefined && !(typeof comp[k] === 'number' && comp[k] >= 0 && comp[k] < 1)) bad(`${x}.${k}`, 'must be a fraction between 0 and 1')
           for (const k of ['many', 'assumed']) if (comp?.[k] !== undefined && typeof comp[k] !== 'boolean') bad(`${x}.${k}`, 'must be true or false')
+          if (comp?.count !== undefined && !(Number.isInteger(comp.count) && comp.count >= 1)) bad(`${x}.count`, 'must be a whole number: how many of them there are in the whole course')
         })
         g.schemes.forEach((s, i) => {
           const x = `${at}.grading.schemes[${i}]`
@@ -102,7 +105,12 @@ export function check(doc) {
     else for (const [key, s] of Object.entries(doc.syllabus)) {
       if (!courses[key]) bad(`syllabus["${key}"]`, 'is not one of the courses')
       if (!s || typeof s.weeks !== 'object') { bad(`syllabus["${key}"].weeks`, 'must be an object keyed by week number'); continue }
-      for (const [n, w] of Object.entries(s.weeks)) { if (!/^\d{1,2}$/.test(n)) bad(`syllabus["${key}"].weeks.${n}`, 'keys are week numbers'); if (!w || typeof w.topic !== 'string') bad(`syllabus["${key}"].weeks.${n}.topic`, 'is missing') }
+      for (const [n, w] of Object.entries(s.weeks)) {
+        if (!/^\d{1,2}$/.test(n)) bad(`syllabus["${key}"].weeks.${n}`, 'keys are week numbers'); if (!w || typeof w.topic !== 'string') bad(`syllabus["${key}"].weeks.${n}.topic`, 'is missing')
+        // A set's own dates, in place of the webassign rule (SPEC §20.103).
+        for (const k of ['posts', 'due']) if (w?.[k] !== undefined && !(typeof w[k] === 'string' && ISO.test(w[k].slice(0, 10)) && (w[k].length === 10 || (w[k][10] === 'T' && HHMM.test(w[k].slice(11))))))
+          bad(`syllabus["${key}"].weeks.${n}.${k}`, 'must be YYYY-MM-DD or YYYY-MM-DDTHH:MM')
+      }
     }
   }
   return p

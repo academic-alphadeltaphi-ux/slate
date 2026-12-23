@@ -15,3 +15,20 @@ export function flaggedIn(review, courseKey, window) {
 }
 // "Week 3: IS-LM (the derivations), Phillips curve; Week 5: supply shocks" — for the line under a test's title
 export const reviewText = flags => flags.map(f => `Week ${f.n}: ${topicsLine(f.topics)}`).join('; ')
+
+// A trial flag is not a topic (SPEC §20.78). The night the dialog shipped (2026-09-30) it was tried with "test", "okk" and
+// "rerrr" / "efrzzr"; a month on, the morning made two of them ECO206 review tasks due before Test 1. A flag is a trial
+// when every word of its topic and of its note is a placeholder or a keyboard mash; one real word anywhere keeps it, and a
+// topic of null with no note is the whole week, never a trial. An upper-case word is an acronym (GDP, PPF, MRS), never a mash.
+const PLACEHOLDERS = new Set(['test', 'tests', 'testing', 'tester', 'testtest', 'tst', 'essai', 'asdf', 'asdfg', 'asdfgh', 'qwerty', 'azerty', 'foo', 'bar', 'baz', 'blah', 'bla', 'lol', 'ok', 'okay', 'k', 'kk', 'hi', 'hey', 'hello', 'yo', 'x', 'xx', 'xxx', 'aaa', 'abc', 'abcd', 'todo', 'tbd', 'na', 'none', 'null', '123', '1234'])
+export function trialWord(raw) {
+  const s = String(raw ?? ''), w = s.toLowerCase().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '')
+  if (!w) return true   // punctuation alone
+  if (PLACEHOLDERS.has(w) || /^o+k+(a+y+)?$/.test(w)) return true
+  if (s !== s.toLowerCase() || !/^[a-z]+$/.test(w)) return false
+  return /([a-z])\1\1/.test(w)                                          // rerrr, okkk, zzz
+    || (w.length >= 4 && !/[aeiouy]/.test(w))                           // sdfg — no vowel at all
+    || /[bcdfghjklmnpqrstvwxz]{5}/.test(w)                              // efrzzr — five consonants in a row
+}
+const trialText = s => { const words = String(s ?? '').trim().split(/\s+/).filter(Boolean); return words.length > 0 && words.every(trialWord) }
+export const isTrialFlag = t => { const parts = [t?.topic, t?.note].filter(x => String(x ?? '').trim()); return parts.length > 0 && parts.every(trialText) }

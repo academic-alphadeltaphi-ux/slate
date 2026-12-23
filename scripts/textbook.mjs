@@ -14,6 +14,12 @@
 //       `[level, title, page]` or `{ level, title, page }` (book page numbers, with `--offset` the PDF page of book
 //       page 1 minus one). The PDF itself is kept as `Textbook/_source/book.pdf`.
 //
+//   node scripts/textbook.mjs week --course KEY --week N --chapters "Ch 4, 5" [--topic TEXT] [--from <announcement>]
+//       Record what a week reads when the course names it nowhere the pass can read it — ECO208's professor says it in a
+//       Friday "plan for next week" announcement — into `Textbook/_weeks.json`. The morning brain calls this when an
+//       announcement names next week's chapters. ECO208's Williamson is a `screenshots` book (no file to keep: chapter
+//       PDFs merged from the student's own screenshots, placed by hand), so for it the map is all the pass keeps.
+//
 //   node scripts/textbook.mjs [--course KEY] [--week N] [--force]
 //       For every course whose notebook holds a textbook, and for every week the course names chapters for — the
 //       outline's `chapters` line in scripts/lib/syllabus.mjs, or, when the professor publishes the outline week by
@@ -42,12 +48,13 @@ import { hasDevTools } from '../server/devtools.js'
 
 const USAGE = `node scripts/textbook.mjs import --course KEY --bundle <json> --images <dir> [--only 1,2] [--force] [--root] [--dry-run] [--json]
 node scripts/textbook.mjs import --course KEY --pdf <book.pdf> [--toc <json>] [--offset N] [--edition TEXT] [--only 1,2] [--force] [--root] [--dry-run] [--json]
+node scripts/textbook.mjs week --course KEY --week N --chapters TEXT [--topic TEXT] [--from TITLE] [--root] [--dry-run] [--json]
 node scripts/textbook.mjs [--course KEY] [--week N] [--force] [--root] [--dry-run] [--json]`
-guardFlags(['--bundle', '--course', '--dry-run', '--edition', '--force', '--images', '--json', '--offset', '--only', '--pdf', '--root', '--toc', '--week'], USAGE)
+guardFlags(['--bundle', '--chapters', '--course', '--dry-run', '--edition', '--force', '--from', '--images', '--json', '--offset', '--only', '--pdf', '--root', '--toc', '--topic', '--week'], USAGE)
 
 const args = process.argv.slice(2)
 const val = k => { const i = args.indexOf(k); return i >= 0 ? args[i + 1] : null }
-const IMPORT = args[0] === 'import'
+const IMPORT = args[0] === 'import', WEEK = args[0] === 'week'
 const DRY = args.includes('--dry-run'), JSON_OUT = args.includes('--json'), FORCE = args.includes('--force')
 const ROOT = notesRoot(process.argv)
 process.env.SLATE_ROOT = ROOT                       // before server/pdf-text.js fixes its ROOT at import
@@ -67,6 +74,7 @@ const editionOf = index => index.edition || (index.format === 'pdf' ? 'the PDF' 
 const TEXTBOOK = 'Textbook'
 const tbDir = key => path.join(ROOT, key, TEXTBOOK)
 const indexPath = key => path.join(tbDir(key), '_textbook.json')
+const weeksPath = key => path.join(tbDir(key), '_weeks.json')      // what a week reads, recorded from an announcement (`week`)
 // A page's name from a chapter's name: "Chapter 1&#58; What Is Statistics?" → "Chapter 1 — What Is Statistics".
 const pageName = s => String(s || '').replace(/&#58;|&colon;/g, ':').replace(/&amp;/g, '&').replace(/\s*[:：]\s*/, ' — ').replace(/[?？]/g, '').replace(/[\/\\]/g, '–').replace(/\s+/g, ' ').trim()
 
@@ -266,14 +274,33 @@ async function importPdf(key) {
   return out
 }
 
+// `week`: what a week reads, said in an announcement → Textbook/_weeks.json.
+async function recordWeek() {
+  const key = val('--course'), n = Number(val('--week')), chapters = val('--chapters')
+  if (!key || !COURSES[key]) { console.error(`--course must name a course in scripts/lib/terms.mjs (got ${key || 'nothing'})`); process.exit(2) }
+  if (!Number.isInteger(n) || !weeks(COURSES[key].term)[n - 1]) { console.error(`--week must be a week of ${key} (got ${val('--week')})`); process.exit(2) }
+  if (chapters == null || !parseChapters(chapters).size) { console.error(`--chapters must name a chapter ("Ch 4, 5", "Ch 2, 4, 5") — got ${chapters == null ? 'nothing' : `"${chapters}"`}`); process.exit(2) }
+  if (SYLLABUS[key]?.weeks?.[n]?.chapters !== undefined) { console.error(`${key} week ${n}: scripts/lib/syllabus.mjs already names its chapters ("${SYLLABUS[key].weeks[n].chapters}") and wins — fix it there`); process.exit(2) }
+  const all = await readJson(weeksPath(key), {})
+  const entry = { chapters, ...(val('--topic') ? { topic: val('--topic') } : {}), ...(val('--from') ? { from: val('--from') } : {}), recordedAt: localStamp() }
+  const prev = all[n], same = prev && prev.chapters === entry.chapters && (prev.topic || '') === (entry.topic || '') && (prev.from || '') === (entry.from || '')
+  if (!same && !DRY) await writeJson(weeksPath(key), { ...all, [n]: entry })
+  log(`${key} week ${n}: ${same ? 'already recorded as' : DRY ? 'would record' : 'recorded'} "${chapters}"${entry.topic ? ` · ${entry.topic}` : ''}`)
+  return { recorded: !same, week: n, entry: same ? prev : entry }
+}
+
 // ---- what a week reads -------------------------------------------------------------------------------------------------
 // The outline's `chapters` line when scripts/lib/syllabus.mjs has one for the week (ECO227; '' means "nothing this
 // week" and is respected), else the first "Read: Textbook …" line on a Quercus page synced into the week's folder
 // (ECO206's topic pages, one a week, unlocked as the term goes — so a week that is still locked names nothing yet and
-// is asked again tomorrow). → { chapters, source: 'outline' | 'topic page', page } or null.
+// is asked again tomorrow). Between the two, a week recorded in `Textbook/_weeks.json` by `week` from an announcement
+// (ECO208, whose professor names next week's chapters in a Friday post). → { chapters, source: 'outline' | 'announcement' |
+// 'topic page', page } or null.
 async function weekReads(key, w, short) {
   const wk = SYLLABUS[key]?.weeks?.[w.n]
   if (wk && wk.chapters !== undefined) return /^(test|no class)/i.test(String(wk.topic || '')) || !wk.chapters ? null : { chapters: wk.chapters, source: 'outline', topic: wk.topic || '' }
+  const said = (await readJson(weeksPath(key), {}))[w.n]          // recorded from an announcement (`week`)
+  if (said?.chapters) return { chapters: said.chapters, source: 'announcement', topic: said.topic || wk?.topic || '', page: said.from || null }
   const weekDir = path.join(ROOT, key, w.dir)
   let names = []
   try { names = (await fs.readdir(weekDir)).filter(f => f.endsWith('.md')).sort() } catch { return null }
@@ -305,6 +332,13 @@ async function weekly() {
     }
     const c = { course: key, book: short, format: index.format || 'mindtap', written: [], kept: [], skipped: [] }
     report.courses.push(c)
+    // A screenshots book (ECO208's Williamson): nothing to cut from, its pages are placed by hand; the pass only says what
+    // each week reads, from the map `week` keeps.
+    if (index.format === 'screenshots') {
+      c.mapped = []
+      for (const w of weeks(info.term)) { if (onlyWeek != null && w.n !== onlyWeek) continue; const r = await weekReads(key, w, short); if (r) c.mapped.push({ week: w.n, chapters: r.chapters, source: r.source }) }
+      continue
+    }
     const docs = new Map()                                         // chapter key → what the cut reads, read once
     const entryFor = k => typeof k === 'number'
       ? index.chapters.find(x => x.type === 'chapter' && x.n === k)
@@ -360,12 +394,15 @@ async function weekly() {
   return report
 }
 
-const result = IMPORT ? await importBook() : await weekly()
+let result
+if (WEEK) { const rec = await recordWeek(); result = { ...(await weekly()), recorded: rec } }
+else result = IMPORT ? await importBook() : await weekly()
 if (JSON_OUT) console.log(JSON.stringify(result, null, 2))
 else if (IMPORT) console.log(`${result.course}: ${result.written.length} chapter page${result.written.length === 1 ? '' : 's'} ${DRY ? 'would be ' : ''}written, ${result.kept.length} kept${result.format === 'mindtap' ? `, ${result.images} figure${result.images === 1 ? '' : 's'} copied${result.figuresMissing ? `, ${result.figuresMissing} figure(s) missing` : ''}` : ` (${result.pages} PDF pages)`}.`)
 else {
   if (!result.courses.length && !result.waiting.length) console.log('No notebook holds a textbook yet — nothing to cut. (scripts/textbook.mjs import puts one there.)')
   for (const c of result.courses) {
+    if (c.mapped) { console.log(`${c.course} · ${c.book}: pages placed by hand from screenshots; ${c.mapped.length} week${c.mapped.length === 1 ? '' : 's'} mapped (${TEXTBOOK}/_weeks.json).`); continue }
     console.log(`${c.course} · ${c.book}: ${c.written.length} week page${c.written.length === 1 ? '' : 's'} ${DRY ? 'would be ' : ''}written, ${c.kept.length} already there${c.skipped.length ? `, ${c.skipped.length} skipped` : ''}.`)
     for (const s of c.skipped) console.log(`  week ${s.week}: ${s.why}`)
     for (const x of c.written) console.log(`  week ${x.week}: ${x.page}${x.pages != null ? ` · ${x.pages} pages` : ''} · ${x.source}${x.textError ? ` · text: ${x.textError}` : ''}`)

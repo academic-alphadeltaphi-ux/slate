@@ -9,8 +9,11 @@
 // SLATE_DEVTOOLS=0 pretends they are absent (the brother simulation asserts the app never wakes them); =1 pretends
 // they are present.
 import fs from 'node:fs'
-import { WIN } from '../scripts/lib/platform.mjs'
+import { WIN, MAC } from '../scripts/lib/platform.mjs'
 
 export const DEVTOOLS_GIT = ['/Library/Developer/CommandLineTools/usr/bin/git', '/Applications/Xcode.app/Contents/Developer/usr/bin/git']
 // On Windows there is no dialog and nothing the Swift helper could be built with: "absent" keeps every Mac-only path shut.
-export const hasDevTools = () => WIN ? false : process.env.SLATE_DEVTOOLS === '0' ? false : process.env.SLATE_DEVTOOLS === '1' ? true : DEVTOOLS_GIT.some(p => fs.existsSync(p))
+// On Linux (the server, SPEC §20.89) there are no shims either: git and python3 are what they say, or missing, and a
+// missing one fails as a missing command. Asking for Apple's folders there answered "absent", which turned off the app
+// server's snapshots and History and the textbook's PyMuPDF on a machine that has all three.
+export const hasDevTools = () => WIN ? false : process.env.SLATE_DEVTOOLS === '0' ? false : process.env.SLATE_DEVTOOLS === '1' ? true : !MAC ? true : DEVTOOLS_GIT.some(p => fs.existsSync(p))

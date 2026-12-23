@@ -113,4 +113,14 @@ if (first) app.whenReady().then(main).catch(e => {
   try { dialog.showErrorBox(`${app.getName()} could not start`, `${e.message}\n\n${advice}`) } catch { }
   app.quit()
 })
-app.on('window-all-closed', () => app.quit())
+// Leaving (2026-10-28): the window flushes its saves and closes in under half a second, but then Node's teardown closes
+// the notes watcher's handles — one per folder and file of the notes root, thousands — one at a time, and on macOS each
+// close rebuilds the FSEvents stream for all the rest: 23 s with the app still in the Dock and the server already gone,
+// which reads as "Cmd-Q does nothing" until Force Quit. By the time the last window is closed the page has flushed and
+// every write is atomic (temp + rename), so the process leaves at once, after running its exit hooks (the dictation
+// helper is stopped there). Not app.exit(): it runs the same teardown and measured 38–42 s; reallyExit is what Node's own
+// process.exit calls once the 'exit' listeners have run — measured 0.5 s.
+let leaving = false
+const leave = () => { if (leaving) return; leaving = true; try { process.emit('exit', 0) } catch { } process.reallyExit(0) }
+app.on('window-all-closed', leave)
+app.on('will-quit', e => { e.preventDefault(); leave() })

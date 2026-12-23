@@ -28,6 +28,8 @@
 .dy-status.busy { color: var(--dy-claude); }
 .dy-dim { color: var(--dy-muted); }
 .dy-steer { display: inline-flex; align-items: center; gap: 4px; margin-left: 10px; color: var(--dy-claude); font-size: 13px; }
+/* an away day (SPEC §20.117): gilt, the one colour that is no course's */
+.dy-away { margin-left: 10px; padding: 1px 8px; border: 1px solid var(--dy-gold); border-radius: 999px; color: var(--dy-gold); font-size: 12px; letter-spacing: .02em; }
 .dy-pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--dy-claude); margin-right: 6px; animation: dy-pulse 1.1s infinite ease-in-out; }
 @keyframes dy-pulse { 0%, 100% { opacity: .3; transform: scale(.85) } 50% { opacity: 1; transform: scale(1) } }
 .dy-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }

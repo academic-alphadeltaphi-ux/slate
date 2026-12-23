@@ -13,7 +13,8 @@
 //   ?now=YYYY-MM-DD freezes the clock, as on /api/course.
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { COURSES, weeks, weekFor, isoOf } from '../../scripts/lib/terms.mjs'
+import { COURSES, weeks, weekFor } from '../../scripts/lib/terms.mjs'
+import { torontoToday } from '../../src/toronto.js'
 import { inReadingWeek, syllabusWeekN, expandMeetings } from '../../src/calendar.js'
 import { summarize } from '../../scripts/lib/problems.mjs'
 import { pairSets, attachRows } from '../../src/problems.js'
@@ -40,13 +41,14 @@ const SPEECH = enabled('speech') && !WIN && (process.arch === 'arm64' || process
 // Same contract as /api/course: a clock override must look like a date, or it is a 400. Without this an
 // unparseable value became the string "Invalid Date" and was compared against real ISO dates all the way down.
 const NOW_RE = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/
+// The day the screen is for: ?now= as given (a Toronto date), else Toronto's today, whatever zone the Mac is in (SPEC §20.76).
 const nowOf = (s, HttpError) => {
-  if (!s) return new Date()
+  if (!s) return torontoToday()
   if (!NOW_RE.test(s)) throw new HttpError(400, 'now must be YYYY-MM-DD or YYYY-MM-DDTHH:MM')
-  const d = new Date(s.length === 10 ? s + 'T12:00:00' : s + ':00')
+  const [y, m, d] = s.slice(0, 10).split('-').map(Number), [hh = 0, mi = 0] = s.slice(11).split(':').map(Number), t = new Date(Date.UTC(y, m - 1, d, hh, mi))
   // '2026-02-30' parses fine and silently means 2 March; only a value that round-trips is the day asked for.
-  if (Number.isNaN(d.getTime()) || d.toLocaleDateString('en-CA') !== s.slice(0, 10)) throw new HttpError(400, 'now is not a real date')
-  return d
+  if (t.getUTCFullYear() !== y || t.getUTCMonth() !== m - 1 || t.getUTCDate() !== d || t.getUTCHours() !== hh || t.getUTCMinutes() !== mi) throw new HttpError(400, 'now is not a real date')
+  return s.slice(0, 10)
 }
 
 export function register(app, ctx) {
@@ -90,7 +92,7 @@ async function courseOf(hubJson, key) {
   return { key, code: k?.code || key, name: k?.name || key, color: k?.color || null, meets: '', url: null }
 }
 async function termView({ store, ROOT, hubJson }, key, term, now) {
-  const today = isoOf(now)
+  const today = now
   const list = await termList(store, key, term)
   const termCode = COURSES[key]?.term || 'Y'
   const cur = weekFor(termCode, today)
@@ -172,10 +174,11 @@ async function coversOf({ store, problemsAll }, key, term, list, w, meetings) {
   // meetings left in it and the shelf would quietly disappear from every past week — the same material missing from
   // the same page, for a different reason. src/calendar.js is the one place a meeting is expanded (SPEC §20.1); the
   // plan is still read on top of it, for the announced topic and for a cancellation.
-  const said = new Map((meetings || []).map(m => [m.kind, m]))
+  // by id, not by kind: a class Claude says is another kind that day keeps the slot's id and shows the new kind (SPEC §20.93)
+  const said = new Map((meetings || []).map(m => [m.id, m]))
   const timetable = expandMeetings(w.monday, isoAdd(w.monday, 6)).filter(m => m.courseKey === key)
   for (const tm of timetable) {
-    const m = { ...tm, ...(said.get(tm.kind) || {}) }
+    const m = { ...tm, ...(said.get(tm.id) || {}) }
     if (m.cancelled) continue
     const src = syllabusWeekN(key, m.kind, w.n)
     if (src == null || src === w.n) continue
@@ -205,7 +208,7 @@ async function coversOf({ store, problemsAll }, key, term, list, w, meetings) {
 }
 
 async function weekView({ store, ROOT, hubJson, HttpError }, key, term, label, now) {
-  const today = isoOf(now), dir = `${key}/${term}/${label}`
+  const today = now, dir = `${key}/${term}/${label}`
   const list = await termList(store, key, term)
   const i = list.findIndex(w => w.label === label)
   const w = list[i] || { n: null, label, monday: null, span: '', term, dir: `${term}/${label}` }

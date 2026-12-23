@@ -24,9 +24,8 @@ export default function CourseTodoSheet({ course, rows, today, onClose, onOpen, 
             <ul className="cts-list">
               {rows.map((r, i) => (
                 <li key={i} className={(r.done ? 'done ' : '') + (r.inClass || r.notOpen ? 'passive' : '')}>
-                  {r.inClass || r.notOpen
-                    ? <span className="cts-ic"><Icon.calendar width="13" height="13" /></span>
-                    : <input type="checkbox" checked={!!r.done} disabled={!r.canTick} onChange={() => onToggle?.(r)} />}
+                  {/* every row ticks (SPEC §20.74), what happens in the room and what is not open yet included */}
+                  <input type="checkbox" checked={!!r.done} disabled={!r.canTick} onChange={() => onToggle?.(r)} />
                   <span className="cts-main">
                     {/* A row, not a plan task: your own tasks (SPEC §20.32) have no meeting behind them. */}
                     <span className="cts-text">{r.title}</span>

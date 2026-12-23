@@ -69,11 +69,13 @@ async function renameRetry(from, to) {
     catch (e) { if (!REAL_WIN || i >= 5 || !['EPERM', 'EBUSY', 'EACCES'].includes(e.code)) throw e; await new Promise(r => setTimeout(r, 50 * 2 ** i)) }
   }
 }
-export async function atomicWrite(file, content) {
+// `at` (ms) dates the file itself, set before the rename so no other program ever sees it dated now (SPEC §20.131).
+export async function atomicWrite(file, content, { at = null } = {}) {
   const dir = path.dirname(file)
   await fs.mkdir(dir, { recursive: true })
   const tmp = path.join(dir, `.tmp-${path.basename(file)}-${crypto.randomBytes(4).toString('hex')}`)
   await fs.writeFile(tmp, content)
+  if (at !== null) await fs.utimes(tmp, new Date(at), new Date(at))
   await renameRetry(tmp, file)
   const h = hashText(typeof content === 'string' ? content : content.toString())
   if (!recentWrites.has(file)) recentWrites.set(file, new Set())

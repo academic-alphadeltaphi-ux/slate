@@ -69,10 +69,14 @@ export const isMissed = (b, { date, today, nowMin }) => !!b && b.state === 'conf
 // three the next morning — so at 00:40 it is still yesterday, at 24:40: a block from midnight to half past one is not
 // missed at ten past twelve, and a Redraft then drafts from 24:40, not from nine. `today` is the calendar's date and
 // `min` the minutes past its midnight. Only the day screen, its missed marks and the day routes read the clock so; the
-// rest of the app keeps the calendar's date.
+// rest of the app keeps the calendar's date. Abroad the hard end is his 03:00 (src/dayplan.js prefsOn), so the day turns then,
+// or at Toronto's midnight when that comes later: 06:00 in Paris (SPEC §20.138).
 export const dayClock = (today, min, hardEndMin = 1620) => (min < hardEndMin - 1440 ? { date: addDays(today, -1), nowMin: min + 1440 } : { date: today, nowMin: min })
 // Minutes as HH:MM that does not wrap and sorts as text: 1480 is 24:40.
 export const unwrapped = m => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`
+// Words written with another clock's hours, each hour naming its city: "due Thu at 23:59" → "due Thu at 23:59 Toronto". Slate's
+// rows speak Toronto's hours, and a draft those of the city it was made in; abroad he reads both beside his own (SPEC §20.138).
+export const tagHours = (text, city = 'Toronto') => String(text).replace(/\b(\d{1,2}:\d\d(?:\s*[–-]\s*\d{1,2}:\d\d)?)(?![\d:]|\s*[–-]\s*\d|\s+Toronto|\s+in\s+\p{Lu}|\s+\p{Lu}\p{Ll}+(?:\s\p{Lu}\p{Ll}+)?\s+time\b)/gu, `$1 ${city}`)
 
 // What a day asks of the student, in a word: how many drafts wait to be confirmed, and whether they are only his own changes to
 // a day he had confirmed (then the button says "Confirm 2 changes"; Claude's proposals are never called changes).

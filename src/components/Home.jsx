@@ -9,11 +9,13 @@ import More from './More.jsx'
 import Timetable, { ClassSheet } from './Timetable.jsx'
 import TaskSheet, { taskItem } from './TaskSheet.jsx'
 import CourseTodoSheet from './CourseTodoSheet.jsx'
-import { rowsFor, isOpen } from '../todo.js'
+import { rowsFor, isOpen, onPage } from '../todo.js'
+import { useTicked, tickAny, tickTask } from './Tick.jsx'
 import CalendarStatus from './CalendarStatus.jsx'
-import { useMyTasks, AddTask, toggleMyTask, removeMyTask } from './MyTasks.jsx'
+import { useMyTasks, AddTask, removeMyTask } from './MyTasks.jsx'
 import { usePlan, toggleTask, courseColor, todayIso, nowHM, nextMeetingOf, basename } from './plan/PlanBits.jsx'
 import { addDays, weekdayOf, relDay, daysTo, SHOW_DAYS } from '../plan.js'
+import { fmtToronto } from '../toronto.js'
 import '../styles/screens.css'
 import '../styles/hub.css'
 
@@ -23,7 +25,7 @@ import '../styles/hub.css'
 // arrived, grouped by course. Each block draws its facts its own way, so the page reads as four different things
 // rather than one tinted card copied forty times. Everything rarer is behind one More.
 // props: { onOpen(path), onOpenTitle(title), onOpenCourse(key), onScreen(name), onTake(courseKey), onDay(iso) — To do, narrowed to one day }
-const fmt = iso => (iso ? new Date(iso).toLocaleString('en-CA', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '')
+const fmt = iso => (iso ? fmtToronto(iso, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '')
 const dayShort = iso => new Date(iso + 'T12:00:00').toLocaleDateString('en-CA', { weekday: 'short', month: 'short', day: 'numeric' })
 const minutes = t => { const [h, m] = String(t || '0:0').split(':').map(Number); return h * 60 + (m || 0) }
 const stripHead = md => String(md || '').replace(/^---[\s\S]*?---\n?/, '').replace(/^# .*\n/, '').trim()
@@ -34,8 +36,8 @@ const stripHead = md => String(md || '').replace(/^---[\s\S]*?---\n?/, '').repla
 const WATCHED = { 'Hub/_hub.json': 'hub', 'Hub/_marks.json': 'hub', 'Hub/_review.json': 'hub', 'Hub/Today/Morning note.md': 'note', 'Hub/_study-queue.json': 'queue', 'Hub/_brain.json': 'brain' }
 // Something to open, and somewhere worth going: not a room you sit in, not a thing that has not opened yet.
 const doable = r => !!r.action && !r.inClass && !r.notOpen
-// A row you tick yourself: a class's task, a week's own work (SPEC §20.35), or one of your own.
-const tickable = r => (r.type === 'prep' || r.type === 'mine' || r.type === 'week') && r.canTick
+// Every row ticks (SPEC §20.74): a class's task, a week's own work, one of your own, a hand-in, a test.
+const tickable = r => !!r?.canTick
 
 // What the last check did, in one clause (SPEC §21.8): "3 new, 3 filed" — or, on the app runner after the button,
 // "3 new, waiting for the next check". Early in the term the numbers are small, and that is the point of saying them.
@@ -124,17 +126,21 @@ export default function Home({ onOpen, onOpenTitle, onOpenCourse, onScreen, onTa
   // A tick is drawn at once — on a class's tasks or on a week's own work — then the plan is read back from disk.
   const toggle = async (m, t) => {
     try {
-      if (!(await toggleTask(m, t))) return
+      if (!(await toggleTask(m, t))) return false
       const flip = list => list.map(y => (y.key === t.key ? { ...y, done: !y.done } : y))
       patch(p => p ? { ...p, meetings: p.meetings.map(x => x.id !== m.id ? x : { ...x, before: flip(x.before), tasks: x.tasks ? { done: x.tasks.done + (t.done ? -1 : 1), total: x.tasks.total + (t.stale ? (t.done ? -1 : 1) : 0) } : x.tasks }),
         weeks: (p.weeks || []).map(x => x.id !== m.id ? x : { ...x, work: flip(x.work) }) } : p)
       refresh()
-    } catch (e) { setError(`Could not tick “${t.text}”: ${e.message}`) }
+      return true
+    } catch { return false }
   }
-  // A row ticks where it lives: your own tasks on their own page, everything else on the week's Plan page.
+  // A row ticks where it lives: a box on a Plan page there, your own tasks on their own page, everything else in
+  // Hub/_ticked.json (SPEC §20.74) — a hand-in done on paper, a test sat, a task whose Plan page is not written yet.
   const tickRow = async r => {
-    if (r.type !== 'mine') return toggle(r.meeting, r.task)
-    try { await toggleMyTask(r.raw); mine.reload() } catch (e) { setError(`Could not tick “${r.title}”: ${e.message}`) }
+    if (onPage(r) && await toggle(r.meeting, r.task)) return
+    const ok = await tickAny(r)
+    if (r.type === 'mine') mine.reload()
+    if (!ok) setError(`Could not tick “${r.title}” — try again in a moment.`)
   }
   const removeRow = async r => { try { await removeMyTask(r.raw); mine.reload() } catch (e) { setError(`Could not delete “${r.title}”: ${e.message}`) } }
   const go = a => { if (!a) return; if (a.url) window.open(a.url, '_blank', 'noopener'); else onOpen(a.path) }
@@ -146,9 +152,10 @@ export default function Home({ onOpen, onOpenTitle, onOpenCourse, onScreen, onTa
   // Everything this course wants, with where each thing goes — the one row model the To do page and the course
   // screen use (src/todo.js, SPEC §20.24), so a task never says two different things in two places.
   const ctxFor = key => ({ ...(ctx[key] || {}), titles })
-  const todoFor = c => rowsFor({ plan, today, now, courseKey: c.key, ctxFor, mine: mine.tasks, courses: hub?.courses || [] })
-  const allTodo = useMemo(() => rowsFor({ plan, hub, tests: plan?.tests || [], today, now, testHorizon: 14, ctxFor, mine: mine.tasks, courses: hub?.courses || [] })
-    .map(r => (r.color ? r : { ...r, color: colorOf(r.courseKey) })), [plan, hub, ctx, titles, today, now, mine.tasks])
+  const ticked = useTicked()
+  const todoFor = c => rowsFor({ plan, today, now, courseKey: c.key, ctxFor, mine: mine.tasks, courses: hub?.courses || [], ticked })
+  const allTodo = useMemo(() => rowsFor({ plan, hub, tests: plan?.tests || [], today, now, testHorizon: 14, ctxFor, mine: mine.tasks, courses: hub?.courses || [], ticked })
+    .map(r => (r.color ? r : { ...r, color: colorOf(r.courseKey) })), [plan, hub, ctx, titles, today, now, mine.tasks, ticked])
   // The week's load, for the strip over the timetable (SPEC §20.63): each day's hours of class, in the courses' pigments,
   // and everything wanted by that day — the same rows the agenda draws, so the strip and the list never disagree.
   const weekLoad = useMemo(() => days.map(d => {
@@ -159,16 +166,15 @@ export default function Home({ onOpen, onOpenTitle, onOpenCourse, onScreen, onTa
   }), [days, plan, allTodo])
   // One task on its own, over the page: ticked where it lives, deleted only when it is yours.
   const pick = r => setTask(r.type === 'mine' ? { ...r, onToggle: () => tickRow(r), onDelete: () => removeRow(r) }
-    : r.type === 'prep' || r.type === 'in-class' ? { ...taskItem(r.task, r.meeting, ctxFor(r.courseKey), today, r.next), onToggle: () => toggle(r.meeting, r.task) }
-    : r.type === 'week' ? { ...r, onToggle: r.canTick ? () => toggle(r.meeting, r.task) : null }
-    : { ...r, onToggle: null })
+    : r.type === 'prep' || r.type === 'in-class' ? { ...taskItem(r.task, r.meeting, ctxFor(r.courseKey), today, r.next), canTick: true, done: r.done, onToggle: () => tickRow(r) }
+    : { ...r, onToggle: () => tickRow(r) })
 
   return (
     <div className="home hub">
       <div className="home-head">
         <div>
           <div className="home-kicker">Home</div>
-          <h1 className="home-title">{new Date().toLocaleDateString('en-CA', { weekday: 'long', month: 'long', day: 'numeric' })}</h1>
+          <h1 className="home-title">{new Date(today + 'T12:00:00').toLocaleDateString('en-CA', { weekday: 'long', month: 'long', day: 'numeric' })}</h1>
           {/* one sentence, set like a deck under the headline: the size of a sentence that matters */}
           <p className="td-say">
             {live ? <>You are in <b style={{ '--c': live.color }}>{live.course} {live.kind.toLowerCase()}</b> until {live.announced?.end || live.end}{(live.announced?.where || live.where) ? <span className="td-say-dim"> · {live.announced?.where || live.where}</span> : null}.</>
@@ -250,7 +256,7 @@ export default function Home({ onOpen, onOpenTitle, onOpenCourse, onScreen, onTa
           </More>
         </div>
       )}
-      {picked && <ClassSheet m={picked} onClose={() => setPicked(null)} onOpen={p => { setPicked(null); onOpen(p) }} onToggle={toggle}
+      {picked && <ClassSheet m={picked} onClose={() => setPicked(null)} onOpen={p => { setPicked(null); onOpen(p) }} onToggle={async (m, t) => { if (t.pending || !(await toggle(m, t))) { await tickTask(m, t); refresh() } }}
         past={picked.date < today || (picked.date === today && (picked.announced?.end || picked.end) <= now)} attendance={attendance[picked.id]} onAttend={ED.work !== false ? attend : null} />}
       {task && <TaskSheet item={task} onClose={() => setTask(null)} onOpen={onOpen} onToggle={task.onToggle} onDelete={task.onDelete} />}
       {courseTodo && <CourseTodoSheet {...courseTodo} today={today} onClose={() => setCourseTodo(null)} onOpen={onOpen} onToggle={tickRow} onAll={() => onScreen?.('todo')} />}

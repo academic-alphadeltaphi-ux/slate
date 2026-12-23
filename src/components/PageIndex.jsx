@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Icon } from './Icons.jsx'
+import { fmtToronto } from '../toronto.js'
 import { kindIcon } from '../kinds.js'
 import '../styles/index.css'
 
@@ -9,7 +10,7 @@ import '../styles/index.css'
 // invited notes into a page nobody opens again, and the student asked for it gone. Notes are written on a week's notes sheet.
 // props: { page, children:[pageRow], onOpen(path) }
 const I = (n, p = { width: 16, height: 16 }) => (Icon[n] || Icon.file)(p)
-const when = ms => (ms ? new Date(ms).toLocaleDateString('en-CA', { month: 'short', day: 'numeric' }) : '')
+const when = ms => (ms ? fmtToronto(ms, { month: 'short', day: 'numeric' }) : '')
 
 export default function PageIndex({ page, children, onOpen }) {
   const [showAll, setShowAll] = useState(false)

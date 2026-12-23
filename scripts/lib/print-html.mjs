@@ -12,22 +12,57 @@
 // SLATE_FAKE_PRINT=1 writes a one-page placeholder PDF instead of running Chrome: the test suite's way of
 // exercising everything around the print without a browser.
 import fs from 'node:fs/promises'
+import fss from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import http from 'node:http'
 import { spawn } from 'node:child_process'
 
-const CHROME = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+// The browser, for every script that prints (this file and scripts/render-sheet.mjs; SPEC §20.89): SLATE_CHROME if it
+// names a file; on a Mac or a PC the system's browsers, then Playwright's own Chromium (`npx playwright install
+// chromium`), newest first. On Linux (the server) Playwright's comes first: the box's setup installs that pinned build
+// (Playwright 1.63.0, chromium-1243, the Mac's), where an apt Google Chrome moves with every upgrade, and Ubuntu's own
+// chromium is a snap, whose private /tmp would hide the PDF it printed from the script waiting for it.
+const MAC_APPS = ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
   '/Applications/Chromium.app/Contents/MacOS/Chromium',
-  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-  ...(process.platform === 'win32' ? ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'] : []),
-  ...(process.platform === 'linux' ? ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'] : [])]
+  '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge']
+const WIN_APPS = ['C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe']
+// Where Playwright keeps its browsers (PLAYWRIGHT_BROWSERS_PATH, else its per-OS cache), and the executable inside a
+// chromium-<revision> folder on each OS: Playwright 1.63 names them chrome-linux64 (x86_64, the server),
+// chrome-linux-arm64, chrome-mac-arm64…; older ones chrome-linux and chrome-mac.
+export function playwrightChromes({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
+  const base = env.PLAYWRIGHT_BROWSERS_PATH && env.PLAYWRIGHT_BROWSERS_PATH !== '0' ? env.PLAYWRIGHT_BROWSERS_PATH
+    : platform === 'darwin' ? path.join(home, 'Library', 'Caches', 'ms-playwright')
+      : platform === 'win32' ? path.join(env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'ms-playwright')
+        : path.join(env.XDG_CACHE_HOME || path.join(home, '.cache'), 'ms-playwright')
+  let revs = []
+  try { revs = fss.readdirSync(base).filter(n => /^chromium-\d+$/.test(n)).sort((a, b) => Number(b.slice(9)) - Number(a.slice(9))) } catch { }
+  const inside = platform === 'darwin'
+    ? [['chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'], ['chrome-mac-x64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'], ['chrome-mac', 'Chromium.app', 'Contents', 'MacOS', 'Chromium']]
+    : platform === 'win32' ? [['chrome-win64', 'chrome.exe'], ['chrome-win', 'chrome.exe']]
+      : [['chrome-linux64', 'chrome'], ['chrome-linux-arm64', 'chrome'], ['chrome-linux', 'chrome']]
+  return revs.flatMap(r => inside.map(parts => path.join(base, r, ...parts)))
+}
+export function chromeCandidates({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
+  const pw = playwrightChromes({ env, platform, home })
+  if (platform === 'darwin') return [...MAC_APPS, ...pw]
+  if (platform === 'win32') return [...WIN_APPS, ...pw]
+  return [...pw, '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser']
+}
 const exists = async p => { try { await fs.access(p); return true } catch { return false } }
-export async function findChrome() {
-  if (process.env.SLATE_CHROME && await exists(process.env.SLATE_CHROME)) return process.env.SLATE_CHROME
-  for (const p of CHROME) if (await exists(p)) return p
+export async function findChrome({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
+  if (env.SLATE_CHROME && await exists(env.SLATE_CHROME)) return env.SLATE_CHROME
+  for (const p of chromeCandidates({ env, platform, home })) if (await exists(p)) return p
   return null
 }
+// The flags every print adds to its own, the ones Playwright starts its Chromium with. No keychain and no password store:
+// Playwright's Chromium on a Mac printed the PDF and then waited on the keychain for ever, never exiting (2026-11-03), and
+// a headless server has no keyring to wait on. On Linux also --no-sandbox: Ubuntu 24.04's AppArmor refuses the
+// unprivileged user namespaces Chromium's sandbox is built on, for any Chromium without a profile of its own, and the
+// browser then exits before printing. What it prints is slate's own HTML, served on loopback. SLATE_CHROME_SANDBOX=1
+// keeps the sandbox (a box that allows it).
+export const chromeFlags = ({ env = process.env, platform = process.platform } = {}) => ['--no-first-run', '--password-store=basic', '--use-mock-keychain',
+  ...(platform === 'linux' && env.SLATE_CHROME_SANDBOX !== '1' ? ['--no-sandbox'] : [])]
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.svg': 'image/svg+xml', '.css': 'text/css', '.js': 'text/javascript', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf' }
 
@@ -67,7 +102,7 @@ export async function printHtml({ html, out, dirs = {}, timeoutMs = 180_000 }) {
   try {
     const pdf = path.join(tmp, 'out.pdf')
     await new Promise((res, rej) => {
-      const p = spawn(chrome, ['--headless', '--disable-gpu', '--no-pdf-header-footer', '--hide-scrollbars', '--run-all-compositor-stages-before-draw',
+      const p = spawn(chrome, ['--headless', '--disable-gpu', ...chromeFlags(), '--no-pdf-header-footer', '--hide-scrollbars', '--run-all-compositor-stages-before-draw',
         `--print-to-pdf=${pdf}`, '--virtual-time-budget=30000', `http://127.0.0.1:${port}/index.html`], { stdio: ['ignore', 'ignore', 'pipe'] })
       let err = ''
       const timer = setTimeout(() => { p.kill('SIGKILL'); rej(new Error(`Chrome took longer than ${timeoutMs / 1000}s`)) }, timeoutMs)

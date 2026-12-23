@@ -6,7 +6,7 @@
 // A row says four things, in this order, because that is the order they are read:
 //   how crucial it is · what it is · when it is wanted · what to do about it (or why there is nothing to do).
 import { resolveTask, resolveItem, linkAction } from './resolve.js'
-import { taskNature, weekdayOf, shortIso, relDay, daysTo, addDays, textbookName, localParts, mentions, taskWords } from './plan.js'
+import { taskNature, weekdayOf, shortIso, relDay, daysTo, addDays, textbookName, localParts, mentions, taskWords, normUrl, HORIZON_DAYS } from './plan.js'
 import { MY_TASKS } from './mytasks.js'
 import { pairSets, attachRows, setSays } from './problems.js'
 import { flaggedIn, reviewText } from './review.js'
@@ -30,6 +30,18 @@ export function natureOf({ type = null, claude = null, kind = null, link = null,
   return optional ? 'optional' : 'required'
 }
 
+// ---- ticks with no box (SPEC §20.74) ---------------------------------------------------------------------------------
+// Every row can be ticked. A class's or a week's task already on its Plan page is ticked there; your own task in your
+// task list; everything else — a hand-in done off Quercus, a test sat, a practice set, a task whose Plan page the morning
+// has not written yet — in Hub/_ticked.json, under the row's id (a hand-in also under its Quercus URL).
+export const onPage = r => !!(r?.task && r.meeting && !r.task.pending)
+export function tickedIn(ticked, id, url = null) {
+  if (!ticked) return false
+  if (id && ticked[id]) return true
+  const u = normUrl(url)
+  return !!u && Object.values(ticked).some(x => x && normUrl(x.url) === u)
+}
+
 // ---- how crucial ------------------------------------------------------------------------------------------------
 // Four levels, from two facts: whether it is marked, and how many days are left. `normal` draws no tag — a badge on
 // every row is a badge on none.
@@ -50,6 +62,9 @@ export function priorityOf({ graded = false, optional = false, daysLeft = null }
 // Claude's own word on a task (SPEC §20.37): its level and why, and where to go when it named somewhere. Claude already
 // weighed the next class and the week, so nothing here raises it.
 const claudePriority = c => ({ level: LEVELS[c.level] ? c.level : 'normal', ...(LEVELS[c.level] || LEVELS.normal), why: c.reason || 'Claude decided' })
+// Claude's word on a row: the task's own, or the one a hand-in's row is lent while that task is past the plan's window
+// (rowsFor, SPEC §20.83). The day reads minutes, weight and splittable off it.
+export const claudeOf = r => r?.task?.claude || r?.claude || null
 // A button that stands in for a link gone dead (resolve.js linkAction) says so on the task sheet.
 const standNote = a => (a?.stand ? `The page it linked is no longer there — this opens ${a.label === 'Open its week' ? 'its week' : 'where it came from'}` : null)
 const withoutLink = text => String(text).replace(/\s+→\s+(?:\[\[[^\]]*\]\]|https?:\/\/\S+)\s*$/, '')
@@ -75,7 +90,7 @@ export function prepRow(t, m, ctx, today, isNext = false) {
   const base = c ? claudePriority(c) : priorityOf({ graded, optional, daysLeft: deadline?.daysLeft })
   const past = deadline.daysLeft < 0, overdue = past && !t.done && !nat.inClass
   return {
-    id: m.id + '|' + t.key, type: nat.inClass ? 'in-class' : 'prep', done: !!t.done, canTick: !t.pending,
+    id: m.id + '|' + t.key, type: nat.inClass ? 'in-class' : 'prep', done: !!t.done, canTick: true,
     task: t, meeting: m, next: isNext, overdue,
     optional, notOpen: nat.notOpen, inClass: nat.inClass,
     nature: natureOf({ type: nat.inClass ? 'in-class' : 'prep', claude: c, kind: t.kind, link: c?.link, optional }),
@@ -108,7 +123,7 @@ export function weekRow(t, w, ctx, today) {
   const base = c ? claudePriority(c) : priorityOf({ graded: t.kind === 'participation', optional, daysLeft: deadline.daysLeft })
   const past = deadline.daysLeft < 0
   return {
-    id: w.id + '|' + t.key, type: 'week', done: !!t.done, canTick: !t.pending,
+    id: w.id + '|' + t.key, type: 'week', done: !!t.done, canTick: true,
     task: t, meeting: { id: w.id, courseKey: w.courseKey, planPage: w.planPage, planBlock: w.planBlock, week: w.week },
     weekWork: !!w.current, week: w.week, overdue: past && !t.done,
     optional, notOpen: nat.notOpen, inClass: false,
@@ -139,9 +154,14 @@ export function dueRow(d, ctx, today, color = null) {
   const deadline = deadlineOf(iso, today)
   const action = resolveItem(d, ctx)
   return {
-    id: 'due|' + (d.title || '') + iso, type: 'hand-in', done: false, canTick: false, overdue: deadline.daysLeft < 0,
+    id: 'due|' + (d.title || '') + iso, type: 'hand-in', done: false, canTick: true, overdue: deadline.daysLeft < 0,
+    // its Quercus URL, which a tick keeps beside it (Hub/_ticked.json) so the morning knows it is in; `offline`: nothing is
+    // handed in on Quercus (on paper, in the room) — once its day is past it is over, not missed (SPEC §20.74)
+    url: d.url || null, offline: !!d.offline,
     optional: false, notOpen: false, inClass: false, nature: 'graded',
-    priority: priorityOf({ graded: true, daysLeft: deadline.daysLeft }),
+    // Marked, so loud within the plan's fourteen days, where Claude makes a task of every hand-in and a row with none is
+    // one he missed; further off there is time (SPEC §20.83) — Writing assignment 1, 43 days away, was `important`.
+    priority: priorityOf({ graded: deadline.daysLeft <= HORIZON_DAYS, daysLeft: deadline.daysLeft }),
     title: d.title || 'Untitled', kindLabel: 'Hand in',
     course: d.course, courseKey: d.courseKey, color: d.color || color,
     by: iso, deadline, when: `${deadline.daysLeft < 0 ? 'was ' : ''}due ${dayLabel(iso)}${dueTime ? ` at ${dueTime}` : ''}`,
@@ -159,7 +179,7 @@ export function testRow(t, ctx, today, review = null) {
   const action = resolveItem(t, ctx)
   const flagged = flaggedIn(review, t.courseKey, t.window)
   return {
-    id: 'test|' + t.courseKey + t.date, type: 'sit', done: false, canTick: false,
+    id: 'test|' + t.courseKey + t.date, type: 'sit', done: false, canTick: true,
     optional: false, notOpen: false, inClass: true, nature: 'graded',
     priority: priorityOf({ graded: true, daysLeft: deadline.daysLeft }),
     title: t.title, kindLabel: 'Test',
@@ -215,7 +235,8 @@ function bookFor(courseKey, text) {
 // `past` (SPEC §20.54): what a class or a week that has gone by still contributes — 'open' (the default) keeps only what was
 // not done, which is what To do and Home want; 'all' keeps the done ones too, for a week page that shows what was missed
 // beside what was done. Nothing that happens in the room, and nothing optional, comes back from the past.
-export function rowsFor({ plan, hub, tests = null, ctxFor: ctxOf = () => ({}), today, now = null, courseKey = null, testHorizon = null, mine = [], courses = [], past = 'open' }) {
+// `ticked` (SPEC §20.74): Hub/_ticked.json's rows — what he ticked that has no box on a Plan page. A row it names is done.
+export function rowsFor({ plan, hub, tests = null, ctxFor: ctxOf = () => ({}), today, now = null, courseKey = null, testHorizon = null, mine = [], courses = [], past = 'open', ticked = null }) {
   const out = []
   // The course's deadlines go to resolve.js with the rest: its rule that gives "Hand in Problem Set 1" the assignment's own
   // URL (SPEC §20.39) reads `ctx.deadlines`, and no screen handed them over, so it never fired.
@@ -273,14 +294,28 @@ export function rowsFor({ plan, hub, tests = null, ctxFor: ctxOf = () => ({}), t
   // thing, on different days and at different levels, was the discrepancy the To do list showed.
   const covered = new Map()
   for (const r of out) { const link = r.task?.claude?.link; if (link && /^https?:\/\//.test(link)) covered.set(`${r.courseKey}|${link}|${r.task.due || r.by}`, r) }
+  // …and so is one whose task the window does not reach yet (plan.later, SPEC §20.83): the Quercus row stands for it until
+  // the task is a row, at Claude's level, with his reason and his minutes — not a bare graded row at `important`.
+  const later = new Map((plan?.later || []).map(t => [`${t.courseKey}|${normUrl(t.link)}|${t.due}`, t]))
+  // A hand-in whose task he ticked is in, whatever Quercus says (SPEC §20.74): handed in on paper, on Crowdmark, at the
+  // door. The ticked task left the list with its day, and the Quercus row it covered came back under Missed every morning.
+  const doneLinks = new Set()
+  for (const [ck, id, t] of [...(plan?.meetings || []).flatMap(m => (m.before || []).map(t => [m.courseKey, m.id, t])), ...(plan?.weeks || []).flatMap(w => (w.work || []).map(t => [w.courseKey, w.id, t]))]) {
+    const link = normUrl(t.claude?.link)
+    if (link && (t.done || tickedIn(ticked, `${id}|${t.key}`, link))) doneLinks.add(`${ck}|${link}`)
+  }
   for (const d of hub?.deadlines || []) {
     if (courseKey && d.courseKey !== courseKey) continue
     if (setDone.has(d)) continue
+    if (d.url && doneLinks.has(`${d.courseKey}|${normUrl(d.url)}`)) continue
     if (folded.has(d)) { const row = folded.get(d); if (row.points == null && d.points) row.points = d.points; continue }
     const r = dueRow(d, ctxFor(d.courseKey), today)
     if (!r || (r.deadline.daysLeft < 0 && d.submitted)) continue   // a hand-in missed stays until Quercus says it is in (SPEC §20.54)
+    if (r.deadline.daysLeft < 0 && r.offline) continue              // …or until its day is past, when nothing is handed in on Quercus
     const twin = d.url ? covered.get(`${d.courseKey}|${d.url}|${r.by}`) : null
     if (twin) { if (twin.points == null && d.points) twin.points = d.points; continue }
+    const far = d.url ? later.get(`${d.courseKey}|${normUrl(d.url)}|${r.by}`) : null
+    if (far) Object.assign(r, { priority: claudePriority(far), reason: far.reason, claude: far })
     out.push(r)
   }
   for (const t of tests || []) {
@@ -289,7 +324,14 @@ export function rowsFor({ plan, hub, tests = null, ctxFor: ctxOf = () => ({}), t
     if (n < 0 || (testHorizon != null && n > testHorizon)) continue
     out.push(testRow(t, ctxFor(t.courseKey), today, hub?.review))
   }
-  return out.sort((a, b) => a.by.localeCompare(b.by) || a.priority.rank - b.priority.rank || String(a.title).localeCompare(String(b.title)))
+  // His ticks on rows with no box of their own: done, and gone with their day like any done row.
+  const kept = []
+  for (const r of out) {
+    if (!r.done && !onPage(r) && tickedIn(ticked, r.id, r.url)) { r.done = true; r.overdue = false; r.tickedHere = true }
+    if (r.tickedHere && past !== 'all' && r.by < today) continue
+    kept.push(r)
+  }
+  return kept.sort((a, b) => a.by.localeCompare(b.by) || a.priority.rank - b.priority.rank || String(a.title).localeCompare(String(b.title)))
 }
 
 // Each course's next class from the plan: the earliest meeting that is not cancelled and not over. → Map courseKey → meeting
@@ -324,7 +366,7 @@ export function practiceRows({ weeks = [], course = null, today, curN = null }) 
       const deadline = tutorial ? deadlineOf(tutorial, today) : null
       const progress = s.rows.length ? `${tried} of ${s.rows.length} tried` : null
       out.push({
-        id: `practice|${w.page}|${s.key}`, type: tutorial ? 'prep-set' : 'practice', done: false, canTick: false, meeting: null, task: null,
+        id: `practice|${w.page}|${s.key}`, type: tutorial ? 'prep-set' : 'practice', done: false, canTick: true, meeting: null, task: null,
         optional: !tutorial, notOpen: false, inClass: false, meetingDate: tutorial,
         priority: tutorial ? priorityOf({ daysLeft: deadline.daysLeft }) : { level: 'optional', ...LEVELS.optional, why: 'practice — not marked, do it when there is time' },
         title: s.name, kindLabel: s.role === 'guide' ? 'Guide' : tutorial ? 'Tutorial questions' : 'Practice',

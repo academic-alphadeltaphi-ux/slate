@@ -12,7 +12,7 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { topicsLine } from '../../src/review.js'
+import { topicsLine, isTrialFlag } from '../../src/review.js'
 
 export const REVIEW_JSON = root => path.join(root, 'Hub', '_review.json')
 export const NOTE = 'Topics flagged for review from the week screen, each with an optional short note; they show on the tests whose windows hold their week, and the morning turns a week of them into one review task before the test. SPEC §21.13.'
@@ -81,11 +81,14 @@ export async function reviewBrief({ flags = {}, weeks = [], tests = [], tasks = 
   const review = [], pages = new Set()
   for (const [n, e] of Object.entries(flags)) {
     const f = weekOf(e, n), w = weeks.find(x => x.n === Number(n)); if (!f || !w) continue
+    // trial flags ("test", "okk", a keyboard mash) are not topics (§20.78): a week of only those is not flagged, and a task
+    // written for it before reads as one for a week he cleared — withdrawn
+    const topics = f.topics.filter(t => !isTrialFlag(t)); if (!topics.length) continue
     const page = await pageOf(w); if (page) pages.add(page)
     const on = tests.filter(t => Array.isArray(t.window?.weeks) && t.window.weeks.includes(w.n)).map(t => ({ title: t.title, date: t.date, inDays: t.inDays }))
     const task = open.find(t => page && t.link === page) || null
-    review.push({ week: w.n, label: w.label, topics: f.topics.map(t => ({ topic: t.topic, note: t.note || null })), line: topicsLine(f.topics),
-      flagged: f.topics.map(t => String(t.at || '').slice(0, 10)).sort().pop() || null, page, tests: on,
+    review.push({ week: w.n, label: w.label, topics: topics.map(t => ({ topic: t.topic, note: t.note || null })), line: topicsLine(topics),
+      flagged: topics.map(t => String(t.at || '').slice(0, 10)).sort().pop() || null, page, tests: on,
       task: task ? { id: task.id, what: task.what, due: task.due || null, done: !!task.done } : null })
   }
   const orphans = open.filter(t => !t.done && FOR_FLAG.test(t.reason || '') && !pages.has(t.link)).map(t => ({ id: t.id, what: t.what }))

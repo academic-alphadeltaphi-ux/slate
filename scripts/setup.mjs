@@ -17,8 +17,11 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { guardFlags } from './lib/argv.mjs'
 import { THIS as ED } from '../src/edition.js'
+import { torontoToday } from '../src/toronto.js'
 import { check } from './lib/courses-schema.mjs'
 import { renderTerms, renderSyllabus, REPO } from './lib/courses-render.mjs'
+import { fixCalendar, fixWeekNumbers, CHECK_WORDS } from './lib/winter-course-file.mjs'
+import { winterBack } from './lib/winter-back.mjs'
 import { quercusAuth, storeToken, probeToken, DEFAULT_API } from './lib/quercus-auth.mjs'
 import { hasDevTools } from '../server/devtools.js'
 import { WIN, LOCAL_APP, desktopDir, documentsDir, findClaude as findClaudeBin, findUv, npmSpawn, spawnable, powershell, machineInfo, childPath, nodeOk, NODE_MIN, uvPythons } from './lib/platform.mjs'
@@ -90,8 +93,8 @@ const SAY = {
   courses: { run: 'node scripts/setup.mjs courses fetch, then your own reading (below), then: node scripts/setup.mjs courses write', ask: 'After `courses fetch`, show them the list and ask: "I found these on your Quercus: … Is that everything you\'re taking this year? Anything there you\'ve dropped?" Then ask for their timetable: "Now I need your class times. Go to acorn.utoronto.ca, open your timetable, take a screenshot (' + (WIN ? 'Windows key + Shift + S, then drag over it' : '⌘ Shift 4, then drag over it') + '), and drop the image into this chat." Read the screenshot: for each course every meeting — day, start, end, room, and whether ACORN calls it LEC, TUT or PRA. Read it back and ask them to confirm, including which one is the lecture and which the tutorial. A course on Quercus that is not on the timetable is usually online: ask "<course> isn\'t on your timetable — is it online, with no class times?" (yes: `meetings: []` and a `meets` line such as "Online, asynchronous"). Then read every course\'s outline, wherever it lives: `node scripts/quercus-sweep.mjs --syllabus --course <id>` prints the Syllabus tab, the front page and any outline or grading page as text, the teachers, the announcements about tests, and names the outline files; `node scripts/quercus-sweep.mjs --course <id> --download setup-downloads/<code>` downloads the files, and you Read the outline PDF. Pull out every test with its date and weight, the grading scheme (with rules like best 3 of 4), the textbook, the professor (the teachers list names them, else an announcement\'s author), the week-by-week topics when the outline lists them (`syllabus.weeks`), and whether the tutorial works through the previous week\'s lecture (tutorialLag). Leave `calendar` out unless the outline gives other term dates. Tools outside Quercus (WebAssign, Crowdmark) need nothing in courses.json: the Links page keeps them. Where the outline is silent, leave the field out — a wrong weight is worse than a missing one. A course with no outline anywhere: say so in one line and ask "do you have the outline for <course>, a PDF or a photo?" — if not, leave its tests and grading out; they are added when the outline appears (the first run, or later). Tell them what you found per course and let them correct it. Then write courses.json in this folder in the shape of `node scripts/courses.mjs example` (Quercus ids from the fetch, meetings from the screenshot, the rest from the syllabuses) and run `node scripts/courses.mjs check courses.json` until it reports no problems.', then: 'After `courses write`, the notebooks exist. Nothing has been fetched yet; that is the first-run step.' },
   claude: { run: 'node scripts/setup.mjs claude', ask: 'Say: "Next I\'m setting up the part of Claude that runs by itself ' + EVERY + '."', then: 'If it says Claude is not logged in, tell them exactly this and wait: "One thing only you can do: ' + (WIN ? 'open PowerShell (press the Windows key, type PowerShell, press Enter), type claude and press Enter,' : 'open Terminal (press ⌘ Space, type Terminal, press Return), type claude and press Return,') + ' choose \'Claude account with subscription\', and log in in the browser window that opens. Come back here when it says you\'re logged in." Then run the step again.' },
   'first-run': RUNNER === 'app'
-    ? { run: 'node scripts/setup.mjs first-run   → then you decide each course (below) → then: node scripts/setup.mjs first-run --finish', ask: 'Say: "Now I\'m fetching everything from your courses — a minute — and then filing it, course by course. This is the long part."', then: 'The first command fetches and lists the courses with something to decide. For each course, one at a time: run `node scripts/run.mjs brief <CODE>` (it prints the brief as JSON), read `scripts/light-prompt.md` once, and decide the brief exactly as it says with `node scripts/brain.mjs …` commands, several per Bash call — confirm or correct each proposal, read each review, write the tasks with links. Keep them posted between courses in one line each ("ECO206: 14 things filed, 3 tasks"). When every course is done, load the `slate-quercus` skill (Skill tool) and do its completeness pass — `node scripts/audit.mjs --json`, act on each flag as it says, audit again — so nothing Quercus holds is left out and every task has its link. If a brief brought an outline you did not have at the courses step (a "Syllabus on Quercus" page, an outline PDF, an announcement with test dates), add what it says to courses.json now — tests, grading, textbook, professor — and run `node scripts/courses.mjs check courses.json` and `node scripts/setup.mjs courses write`. Then run `node scripts/setup.mjs first-run --finish`. Then the fourth confirmation — show them, don\'t just report: run `node scripts/brain.mjs log --run last` and pick five placements, e.g. "Here\'s some of what I filed, so you can see how it thinks: · ECO206_W1_Slides.pdf → Week 1, under the lecture · Problem Set 1 → Week 2, under the tutorial. Does that look right?" Anything they correct: `node scripts/brain.mjs place "<page.md>" --to "<folder>" --reason "…"`. Then say plainly how much there is: "Your professors have posted N things so far and they are all filed. It looks sparse now because the term has just started — every morning the app fetches what is new and files it, so the weeks fill up as you go." If the usage limit stops you: nothing is lost, say so, and "continue setting up slate" later carries on where it stopped.' }
-    : { run: 'node scripts/setup.mjs first-run', ask: 'Say: "Now I\'m fetching everything from your courses and filing it — a few minutes." Run it with a ten-minute timeout.', then: 'Then the fourth confirmation — show them, don\'t just report: run `node scripts/brain.mjs log --run last` and pick five placements, e.g. "Here\'s some of what I filed, so you can see how it thinks: · ECO206_W1_Slides.pdf → Week 1, under the lecture · Problem Set 1 → Week 2, under the tutorial. Does that look right?" Anything they correct: `node scripts/brain.mjs place "<page.md>" --to "<folder>" --reason "…"`. Then say plainly how much there is: "Your professors have posted N things so far and they are all filed. It looks sparse now because the term has just started — every morning the app fetches what is new and files it, so the weeks fill up as you go." If the step says Claude\'s usage limit was reached, say so plainly: nothing is lost, the rest is filed at the next run, and "continue setting up slate" later carries on.' },
+    ? { run: 'node scripts/setup.mjs first-run   → then you decide each course (below) → then: node scripts/setup.mjs first-run --finish', ask: 'Say: "Now I\'m fetching everything from your courses, a few minutes, and then filing it, course by course. This is the long part."', then: 'The first command fetches and lists the courses with something to decide. For each course, one at a time: run `node scripts/run.mjs brief <CODE>` (it prints the brief as JSON), read `scripts/light-prompt.md` once, and decide the brief exactly as it says with `node scripts/brain.mjs …` commands, several per Bash call — confirm or correct each proposal, read each review, write the tasks with links. Keep them posted between courses in one line each ("ECO206: 14 things filed, 3 tasks"). When every course is done, load the `slate-quercus` skill (Skill tool) and do its completeness pass — `node scripts/audit.mjs --json`, act on each flag as it says, audit again — so nothing Quercus holds is left out and every task has its link. If a brief brought an outline you did not have at the courses step (a "Syllabus on Quercus" page, an outline PDF, an announcement with test dates), add what it says to courses.json now — tests, grading, textbook, professor — and run `node scripts/courses.mjs check courses.json` and `node scripts/setup.mjs courses write`. Then run `node scripts/setup.mjs first-run --finish`. Then the fourth confirmation — show them, don\'t just report: run `node scripts/brain.mjs log --run last` and pick five placements, e.g. "Here\'s some of what I filed, so you can see how it thinks: · ECO206_W1_Slides.pdf → Week 1, under the lecture · Problem Set 1 → Week 2, under the tutorial. Does that look right?" Anything they correct: `node scripts/brain.mjs place "<page.md>" --to "<folder>" --reason "…"`. Then say plainly how much there is: "Your professors have posted N things so far and they are all filed. Every morning the app fetches what is new and files it, so the weeks fill up as you go." If the usage limit stops you: nothing is lost, say so, and "continue setting up slate" later carries on where it stopped.' }
+    : { run: 'node scripts/setup.mjs first-run', ask: 'Say: "Now I\'m fetching everything from your courses and filing it — a few minutes." Run it with a ten-minute timeout.', then: 'Then the fourth confirmation — show them, don\'t just report: run `node scripts/brain.mjs log --run last` and pick five placements, e.g. "Here\'s some of what I filed, so you can see how it thinks: · ECO206_W1_Slides.pdf → Week 1, under the lecture · Problem Set 1 → Week 2, under the tutorial. Does that look right?" Anything they correct: `node scripts/brain.mjs place "<page.md>" --to "<folder>" --reason "…"`. Then say plainly how much there is: "Your professors have posted N things so far and they are all filed. Every morning the app fetches what is new and files it, so the weeks fill up as you go." If the step says Claude\'s usage limit was reached, say so plainly: nothing is lost, the rest is filed at the next run, and "continue setting up slate" later carries on.' },
   speech: { run: 'node scripts/setup.mjs speech', ask: WIN ? 'Say: "Installing a small video tool (ffmpeg). The speech features — recordings into text, dictation — are Mac-only and are skipped here." Run it with a ten-minute timeout.' : 'Apple Silicon only (the step skips itself on Intel). Say: "Installing the speech engine that turns recordings into text — it runs entirely on your Mac, nothing is sent anywhere." Run it with a ten-minute timeout.', then: null },
   app: { run: 'node scripts/setup.mjs app', ask: 'Say: "Building the app now — about a minute." Run it with a ten-minute timeout.', then: WIN ? `Then tell them: "${ED.app} is on your Desktop now, a shortcut with the crest. Double-click it and it opens on your courses." Have them open it and confirm they see their courses. It is put together on this PC, so Windows raises no warning about where it came from; should a blue "Windows protected your PC" box ever appear, the fix is once: More info, then Run anyway.` : `Then tell them: "${ED.app} is ${APP_WHERE} now. Double-click it and it opens on your courses — give it ten seconds the first time." Have them open it and confirm they see their courses. It is built on this Mac, so macOS raises no warning about where it came from. If nothing seems to happen: a macOS question may be waiting behind other windows — "${ED.app} would like to access files in a folder" — and the answer is Allow; it only comes up when the notes or this Slate folder are in Documents, on the Desktop or in Downloads. If they clicked Don't Allow, the app cannot reach their notes: System Settings → Privacy & Security → Files and Folders → ${ED.app}, allow the folder, open it again. Should macOS ever refuse the app itself ("Apple could not verify…"): System Settings → Privacy & Security → scroll down → Open Anyway, once.` },
   schedule: RUNNER === 'app'
@@ -205,7 +208,7 @@ async function coursesFetch() {
   }
   // Quercus spells a code "ECO208Y1 Y LEC0101", "CLA204H1 F LEC0201" or " ECO206Y1Y LEC5101/5201" — the term letter may
   // touch the suffix — and lists last year's courses as active too, so the term's name says which year a course is.
-  const now = new Date(), ay = now.getMonth() >= 7 ? now.getFullYear() : now.getFullYear() - 1
+  const [y, m] = (process.env.SLATE_TODAY || torontoToday()).split('-').map(Number), ay = m >= 8 ? y : y - 1   // SLATE_TODAY: the scenarios' day (terms.mjs)
   const list = all.filter(c => c.course_code && /\b[A-Z]{3}\d{3}[HY]\d/.test(c.course_code)).map(c => {
     const m = /\b([A-Z]{3})(\d{3})([HY]\d)\s*([FSY])?\b/.exec(c.course_code), tn = c.term?.name || ''
     const term = m[4] || (m[3].startsWith('Y') ? 'Y' : /winter/i.test(tn) ? 'S' : /fall/i.test(tn) ? 'F' : null)
@@ -225,21 +228,50 @@ function coursesWrite() {
   const nr = root(); if (!nr) fail('The notes folder is not set yet: do the notes step first.')
   if (!src) fail('There is no courses.json in this folder yet. Write it in the shape of `node scripts/courses.mjs example` and run this step again.')
   let doc = null; try { doc = JSON.parse(fs.readFileSync(src, 'utf8')) } catch (e) { fail(`courses.json is not valid JSON: ${e.message}`) }
+  // The winter starts on Jan 11, not Jan 4 as the first releases had it (SPEC §21.18): the date here, the week folders and
+  // the week numbers below. Once per install, so a date their Claude puts back on purpose stays.
+  const aside = path.join(REPO, 'setup-downloads', `winter-weeks-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`)
+  const winterLines = [], saveDoc = () => { const to = path.join(aside, 'courses.json'); fs.mkdirSync(aside, { recursive: true }); if (!fs.existsSync(to)) fs.copyFileSync(src, to); fs.writeFileSync(src, JSON.stringify(doc, null, 2) + '\n') }
+  if (!state.winter && doc && typeof doc === 'object') { const line = fixCalendar(doc); if (line) { saveDoc(); winterLines.push(line) } }
   const problems = check(doc)
   if (problems.length) fail(`${problems.length} problem(s) in courses.json — fix them and run this step again:\n  · ` + problems.join('\n  · '))
   const found = new Set((state.coursesFound || []).map(c => c.id))
   const unknown = Object.entries(doc.courses).filter(([k, c]) => found.size && !found.has(c.id)).map(([k, c]) => `${k} (id ${c.id})`)
   if (unknown.length && !args.includes('--force')) fail(`These courses carry an id that "courses fetch" did not see on this account: ${unknown.join(', ')}. Check the ids, or pass --force if they are right.`)
   fs.mkdirSync(path.join(nr, 'Hub'), { recursive: true })
-  fs.copyFileSync(src, path.join(nr, 'Hub', '_courses.json'))
   fs.writeFileSync(path.join(REPO, 'scripts', 'lib', 'terms.mjs'), renderTerms(doc, 'Hub/_courses.json'))
   fs.writeFileSync(path.join(REPO, 'scripts', 'lib', 'syllabus.mjs'), renderSyllabus(doc, 'Hub/_courses.json'))
   const load = capture(process.execPath, ['-e', "import('./scripts/lib/terms.mjs').then(m => console.log('loaded ' + Object.keys(m.COURSES).length))"])
   if (!/^loaded \d+$/.test(load || '')) fail('The rendered course file does not load — this is a bug in the renderer, not in courses.json. Note it in Setup progress.md.')
+  // the week folders follow the calendar before add-course adds what is missing: after it, both numberings are on disk
+  const moved = winterWeeks(aside)
+  if (moved?.changed && !state.winter?.numbers) {
+    const n = fixWeekNumbers(doc, moved.courses.map(c => c.course))
+    if (n.changed.length) { saveDoc(); fs.writeFileSync(path.join(REPO, 'scripts', 'lib', 'syllabus.mjs'), renderSyllabus(doc, 'Hub/_courses.json')); winterLines.push(...n.changed) }
+    const record = path.join(nr, 'Hub', '_winter-weeks.json'), r = readJson(record) || {}
+    fs.writeFileSync(record, JSON.stringify({ ...r, check: n.check, words: n.check.length ? CHECK_WORDS : undefined }, null, 2) + '\n')
+    if (n.check.length) winterLines.push(`${CHECK_WORDS}: ${n.check.join('; ')}.`)
+  }
+  if (moved?.changed) winterLines.unshift(...winterWords(moved))
+  else if (moved?.error) winterLines.push(`The winter weeks could not be renumbered (${moved.error}); the next morning check tries again.`)
+  if (winterLines.length) { state.winter = { at: new Date().toISOString(), aside, numbers: !!(state.winter?.numbers || moved?.changed) }; state.notes.push(`${new Date().toISOString().slice(0, 10)}: ${winterLines[0]}`) }
+  if (fs.existsSync(path.join(aside, 'courses.json'))) fs.writeFileSync(path.join(aside, 'courses-after.json'), fs.readFileSync(src))   // what the rollback compares with before it puts the first one back
+  fs.copyFileSync(src, path.join(nr, 'Hub', '_courses.json'))
   for (const key of Object.keys(doc.courses)) { const r = sh(process.execPath, [path.join(REPO, 'scripts', 'add-course.mjs'), '--course', key, '--json'], { stdio: ['ignore', 'pipe', 'inherit'] }); if (r.status !== 0) fail(`The notebook for ${key} could not be made.`) }
   done('courses', { note: Object.keys(doc.courses).join(', ') })
-  out(`Course file written and notebooks made for ${Object.keys(doc.courses).join(', ')}.`, { ok: true, courses: Object.keys(doc.courses) })
+  // the plan and its pages say each week by its new name at once, not from tomorrow's check
+  if (moved?.changed) spawnSync(process.execPath, [path.join(REPO, 'scripts', 'plan.mjs'), '--json', '--pages'], { cwd: REPO, env: { ...ENV, SLATE_ROOT: nr }, encoding: 'utf8', windowsHide: true })
+  out([`Course file written and notebooks made for ${Object.keys(doc.courses).join(', ')}.`, ...winterLines].join('\n'), { ok: true, courses: Object.keys(doc.courses), winter: winterLines.length ? { lines: winterLines, aside } : null })
 }
+// The winter's week folders on the calendar just rendered (scripts/winter-weeks.mjs, a process of its own: it reads the new
+// terms.mjs). → its report, or { error }: a notebook that could not be moved is still a notebook, and the step goes on.
+function winterWeeks(aside) {
+  const r = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'winter-weeks.mjs'), '--json', '--root', root(), '--aside', aside], { cwd: REPO, env: ENV, encoding: 'utf8', windowsHide: true, maxBuffer: 16 << 20 })
+  try { return JSON.parse(String(r.stdout).trim().split('\n').pop()) } catch { return { error: String(r.stderr || r.error?.message || 'no answer').trim().split('\n').filter(l => l.trim() && !/^\s*at /.test(l)).pop() || 'no answer' } }
+}
+const winterWords = r => ['Winter classes start on Monday January 11, so the winter weeks are renumbered: each page moved with its date, and the empty week of January 4 is gone.',
+  ...(r.kept.length ? [`Kept beside a page of the same name: ${r.kept.map(([, t]) => t).join(', ')}.`] : []),
+  ...(r.left.length ? [`Not moved yet: ${r.left.map(l => `${l.page} (${l.why})`).join(', ')}. The next morning check takes them.`] : [])]
 const findClaude = findClaudeBin   // SLATE_CLAUDE_BIN set but missing means not installed (the scenarios)
 function claudeStep() {
   let bin = findClaude()
@@ -256,6 +288,8 @@ function claudeStep() {
 }
 function firstRun() {
   if (!state.done.courses) fail('The courses step has to be done first.')
+  // a whole term of lecture videos is more than one fetch brings: it is stopped, what came is kept, and the same step goes on (SPEC §21.18)
+  const failed = j => fail(/What it had fetched is kept/.test(j.note || '') ? `${j.note}\nRun this step again, as many times as it says so: it goes on from there. Tell them it is still downloading.` : j.note || 'The first run failed (see above).')
   if (RUNNER === 'app') {
     // In two halves, with their Claude deciding in between (SPEC §21.8): fetch → (brief + brain.mjs per course) → --finish.
     const runJson = a => { const r = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'run.mjs'), ...a], { cwd: REPO, env: ENV, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 * 1024 * 1024 }); const lines = String(r.stdout || '').trim().split('\n'); let j = null; try { j = JSON.parse(lines[lines.length - 1]) } catch { } console.log(lines.slice(0, -1).join('\n')); return j }
@@ -270,12 +304,11 @@ function firstRun() {
     }
     const j = runJson(['fetch', '--from', 'setup'])
     if (!j) fail('The fetch did not report back (see above).')
-    if (j.reason === 'token' || j.reason === 'network') fail(j.note)
-    if (j.ok === false) fail(j.note || 'The fetch failed (see above).')
+    if (j.ok === false) failed(j)
     const f = j.fetched || {}
     state.firstRun = { startedAt: new Date().toISOString(), fetched: f }; save()
     const list = (j.courses || []).map(c => `${c.code} (${c.waiting} waiting, ${c.reviews} to read)`).join(', ')
-    return out(`Fetched ${f.newFiles ?? 0} file(s), ${f.newAnnouncements ?? 0} announcement(s), ${f.newPages ?? 0} page(s). ${(j.courses || []).length} course(s) to decide: ${list || 'none'}. Now decide each course: node scripts/run.mjs brief <CODE> prints its brief; follow scripts/light-prompt.md with node scripts/brain.mjs commands (several per call); when every course is done, run node scripts/setup.mjs first-run --finish.`, { ok: true, phase: 'deciding', ...j })
+    return out(`Fetched ${f.newFiles ?? 0} file(s), ${f.newAnnouncements ?? 0} announcement(s), ${f.newPages ?? 0} page(s).${f.videosLater ? ` ${f.videosLater} lecture video(s) are still to come: each check brings a few, so tell them the Videos shelf fills up over the next days.` : ''} ${(j.courses || []).length} course(s) to decide: ${list || 'none'}. Now decide each course: node scripts/run.mjs brief <CODE> prints its brief; follow scripts/light-prompt.md with node scripts/brain.mjs commands (several per call); when every course is done, run node scripts/setup.mjs first-run --finish.`, { ok: true, phase: 'deciding', ...j })
   }
   const r = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'run.mjs'), 'morning', '--from', 'setup'], { cwd: REPO, env: ENV, encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 * 1024 * 1024 })
   const lines = String(r.stdout || '').trim().split('\n'); let j = null; try { j = JSON.parse(lines.pop()) } catch { }
@@ -485,10 +518,11 @@ async function adopt() {
   save()
   // 6. The course file: the earlier courses.json (else the copy the notes keep), rendered by this copy's code.
   const src = [path.join(moved ? moved.to : e.folder, 'courses.json'), path.join(e.notes, 'Hub', '_courses.json')].find(p => fs.existsSync(p))
-  let courses = null
+  let courses = null, winter = []
   if (src) {
     fs.copyFileSync(src, COURSES_JSON)
-    const w = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'setup.mjs'), 'courses', 'write'], { cwd: REPO, env: ENV, encoding: 'utf8', windowsHide: true, maxBuffer: 16 << 20 })
+    const w = spawnSync(process.execPath, [path.join(REPO, 'scripts', 'setup.mjs'), 'courses', 'write', '--json'], { cwd: REPO, env: ENV, encoding: 'utf8', windowsHide: true, maxBuffer: 16 << 20 })
+    try { winter = JSON.parse(w.stdout.trim().split('\n').pop()).winter?.lines || [] } catch { }   // the earlier copy counted the winter from Jan 4 (SPEC §21.18)
     Object.assign(state, readJson(STATE) || {})   // the child wrote the courses step
     if (w.status === 0 && state.done.courses) { state.done.courses.carried = true; save(); courses = 'ok' }
     else courses = String(w.stderr || w.stdout || '').trim().split('\n').slice(-6).join('\n')
@@ -498,6 +532,7 @@ async function adopt() {
     `- the notes stay where they are: ${e.notes}${moved ? ` — they shared that folder with the earlier copy's code, which is now in ${path.relative(REPO, moved.to)} (${moved.names.length} item(s)), so only the notes are left there` : ''};`,
     `- the Quercus key: ${state.done.token ? 'found, it works' : auth ? `found but Quercus refused it (${probe?.status}) — the token step asks for a new one` : 'not found on this computer — the token step asks for it (two minutes)'};`,
     `- the course file: ${courses === 'ok' ? 'rendered from their courses.json' : src ? `courses.json is copied here but did not render:\n${courses}\n  Fix courses.json (\`node scripts/courses.mjs check courses.json\`), then \`node scripts/setup.mjs courses write\`` : 'no courses.json in the earlier copy — the courses step writes one'};`,
+    ...(winter.length ? [`- the winter weeks: ${winter.join(' ').replace(/\.$/, '')};`] : []),
     `- the first run: ${ran ? 'done already — nothing is fetched twice' : 'not done in the earlier copy — the first-run step does it'};`,
     `- the earlier morning check: ${rm.status === 0 ? `switched off (its ${WIN ? 'Task Scheduler tasks' : 'launchd agents'}, if it had any)` : `could not be switched off: ${String(rm.stderr || rm.stdout).trim().split('\n').pop()}`}${appTasks.length ? `; its task(s) in the Claude app — ${appTasks.join(', ')} — still point at the earlier folder: delete them now with the delete_scheduled_task tool (or Routines in the sidebar); the schedule step makes this copy's own` : ''}.`,
     `Next: node scripts/setup.mjs status — ${next ? `it goes on from ${next}` : 'everything is done'}. Their earlier ${ED.app} no longer opens; the app step builds this one in its place. Once it opens on their courses, the earlier folder ${moved ? `(${e.folder}) is their notes: it stays` : `(${e.folder}) can be deleted — never before, and never the notes (${e.notes})`}.`,
@@ -506,6 +541,9 @@ async function adopt() {
 function adoptUndo() {
   const a = state.adopted
   if (!a) fail('Nothing was carried over into this copy, so there is nothing to undo.', { reason: 'nothing' })
+  // the earlier copy counts its winter weeks its own way: the weeks this one renumbered go back with it (SPEC §21.18)
+  const winter = winterBack(REPO, a.at); if (winter) fail(`${winter} Nothing was changed.`, { reason: 'winter' })
+  delete state.winter
   const back = [], left = []
   for (const name of a.moved?.names || []) {
     const from = path.join(a.moved.to, name), to = path.join(a.moved.from, name)

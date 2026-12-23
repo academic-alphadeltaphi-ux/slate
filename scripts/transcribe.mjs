@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 // Turn every un-transcribed recording in the notebooks into words (SPEC 18.3).
 //   node scripts/transcribe.mjs [--root /path] [--course "ECO 208Y1"] [--page "<rel path>"] [--dry-run]
-//                               [--engine parakeet|whisper] [--model <hf repo>]
+//                               [--engine parakeet|whisper|cpu] [--model <hf repo | whisper size>]
+//
+// `--engine cpu` (or SLATE_STT_ENGINE=cpu) is the server's (SPEC §20.97): faster-whisper on the CPU through
+// scripts/server/transcribe-cpu.py, with the interpreter SLATE_CPU_PYTHON, else ~/.local/share/slate/cpu-venv/bin/python, and
+// the model SLATE_STT_MODEL, else small.en. It writes the same files, so nothing that reads a transcript changes. Off a Mac,
+// without it, this is one `skipped:` line: the server's wrapper transcribes after its run, under its own wall clock.
 //
 // The unit is the recording, not the page: outputs are named after the audio file and land beside it,
 // in its `.assets/`, and the same recording filed on two pages is transcribed once, not once per page —
@@ -14,26 +19,38 @@ import path from 'node:path'
 import os from 'node:os'
 import { spawn } from 'node:child_process'
 import { COURSES, localStamp } from './lib/terms.mjs'
-import { notesRoot } from './lib/root.mjs'
+import { notesRoot, REPO } from './lib/root.mjs'
 import { ensureUvFfmpeg } from './lib/mymedia.mjs'
 import { guardFlags } from './lib/argv.mjs'
+import { MAC, PLATFORM } from './lib/platform.mjs'
 
 guardFlags(['--course', '--dry-run', '--engine', '--language', '--model', '--output-dir', '--output-format', '--page', '--root', '--verbose'])
 
 const args = process.argv.slice(2)
 const flag = (n, d) => { const i = args.indexOf(n); return i < 0 ? d : args[i + 1] }
 const DRY = args.includes('--dry-run')
-const ROOT = notesRoot(process.argv)
 // Parakeet TDT on the M-series GPU: ~12x real time, and — unlike whisper — it does not fall into
 // repetition loops on long lectures (whisper-turbo lost a whole passage of ECO208 Session 1 to one).
-// `--engine whisper` keeps mlx-whisper large-v3-turbo available as a second opinion.
-const ENGINE = flag('--engine', 'parakeet')
-const MODEL = flag('--model', ENGINE === 'whisper' ? 'mlx-community/whisper-large-v3-turbo' : null)
+// `--engine whisper` keeps mlx-whisper large-v3-turbo available as a second opinion; `--engine cpu` is the server's.
+const ENGINE = flag('--engine', process.env.SLATE_STT_ENGINE || 'parakeet')
+const CPU = ENGINE === 'cpu'
+// The mlx engines are Apple silicon only (SPEC §20.87): off macOS, one line and out — never an install. The server runs this
+// with --engine cpu itself, after its run (SPEC §20.97), so the run's own step stays a quick skip.
+if (!MAC && !CPU) { console.log(`skipped: transcribe.mjs — Parakeet and mlx-whisper need mlx on Apple silicon; this machine is ${PLATFORM}, where the morning wrapper transcribes after the run (--engine cpu, SPEC §20.97)`); process.exit(0) }
+const CPU_PY = process.env.SLATE_CPU_PYTHON || path.join(os.homedir(), '.local', 'share', 'slate', 'cpu-venv', 'bin', 'python')
+const CPU_WORKER = path.join(REPO, 'scripts', 'server', 'transcribe-cpu.py')
+if (CPU && !DRY && !((await fs.access(CPU_PY).then(() => true, () => false)) && (await fs.access(CPU_WORKER).then(() => true, () => false)))) {
+  console.log(`skipped: transcribe.mjs --engine cpu — the CPU engine is not installed (${CPU_PY}; scripts/server/README.md, "The CPU engine")`)
+  process.exit(0)
+}
+const ROOT = notesRoot(process.argv)
+const MODEL = flag('--model', ENGINE === 'whisper' ? 'mlx-community/whisper-large-v3-turbo' : CPU ? (process.env.SLATE_STT_MODEL || 'small.en') : null)
+const LABEL = CPU ? 'faster-whisper' : ENGINE   // what the transcript and the page line name
 const ONLY = flag('--course', null)
 const ONLY_PAGE = flag('--page', null)
 const MEDIA_RE = /\.(m4a|mp3|wav|aac|ogg|flac|aiff|caf|mp4|mov|webm)$/i
 
-const BIN = path.join(os.homedir(), '.local', 'bin', ENGINE === 'whisper' ? 'mlx_whisper' : 'parakeet-mlx')
+const BIN = CPU ? CPU_PY : path.join(os.homedir(), '.local', 'bin', ENGINE === 'whisper' ? 'mlx_whisper' : 'parakeet-mlx')
 // parakeet decodes the audio with ffmpeg from PATH: static-ffmpeg's folder, fetched before the first recording when setup
 // never did (scripts/lib/mymedia.mjs); without it, whatever PATH already has. The folder this used to fall back to was
 // the one that had just been looked for and not found.
@@ -174,13 +191,14 @@ for (const page of await recordingPages(ROOT)) {
   if (ONLY_PAGE && rel !== ONLY_PAGE && page.md !== ONLY_PAGE) continue
   const assets = page.base + '.assets'
   const audio = path.join(path.dirname(page.md), page.media.src)
-  if (!(await exists(audio))) { console.log(`  skip ${rel}: audio missing`); continue }
   const stem = path.basename(audio).replace(/\.[^.]+$/, '')
   const home = path.dirname(audio)       // the recording's own folder: where its transcript goes and is read from
-  const txtRel = path.relative(path.dirname(page.md), path.join(home, stem + '.txt'))
   // Already done — beside this recording, or under the page's own name from before transcripts were
-  // named after the recording.
+  // named after the recording. Asked before whether the audio is here: the server holds every transcript the Mac made,
+  // but not the recordings, which stay on the Mac once transcribed (SPEC §20.88, §20.116).
   if (transcribed.has(path.join(home, stem)) || await exists(path.join(assets, page.title + '.srt'))) continue
+  if (!(await exists(audio))) { console.log(`  skip ${rel}: audio missing`); continue }
+  const txtRel = path.relative(path.dirname(page.md), path.join(home, stem + '.txt'))
 
   // The same file, transcribed where it was filed first: its words are copied, not heard again.
   const twin = await sameRecording(audio, stem)
@@ -194,7 +212,7 @@ for (const page of await recordingPages(ROOT)) {
     }
     const tr = await readJson(path.join(home, stem + '.transcript.json'), {})
     const n = tr.paragraphs?.length || 0
-    await writeHeader(page, rel, [`_Transcribed · ${n} paragraphs · ${tr.minutes ?? '?'} min · ${tr.engine || ENGINE}${tr.model ? ' ' + tr.model.split('/').pop() : ''}, copied from \`${from}\`._`,
+    await writeHeader(page, rel, [`_Transcribed · ${n} paragraphs · ${tr.minutes ?? '?'} min · ${tr.engine || LABEL}${tr.model ? ' ' + tr.model.split('/').pop() : ''}, copied from \`${from}\`._`,
       `_The transcript is under the player; the text is also in \`${txtRel}\`._`])
     keep(home, stem, true)
     console.log(`  ✓ ${rel} — ${n} paragraphs, the transcript of the same recording`)
@@ -206,7 +224,8 @@ for (const page of await recordingPages(ROOT)) {
   if (DRY) { done.push(rel); keep(home, stem, true); continue }
 
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'slate-stt-'))
-  const argv = ENGINE === 'whisper'
+  const argv = CPU ? ['-I', CPU_WORKER, audio, '--output-dir', tmp, '--model', MODEL]
+    : ENGINE === 'whisper'
     ? ['--model', MODEL, '--language', 'en', '--output-format', 'json', '--output-dir', tmp, '--verbose', 'False', audio]
     : [...(MODEL ? ['--model', MODEL] : []), '--output-format', 'all', '--output-dir', tmp, audio]
   const t0 = Date.now()
@@ -214,7 +233,7 @@ for (const page of await recordingPages(ROOT)) {
 
   const data = await readJson(path.join(tmp, stem + '.json'), null)
   const segments = data?.sentences || data?.segments || []
-  if (!segments.length) { console.log(`  ! ${rel}: ${ENGINE} produced nothing`); continue }
+  if (!segments.length) { console.log(`  ! ${rel}: ${LABEL} produced nothing`); continue }
   const paras = paragraphs(segments)
   const took = Math.round((Date.now() - t0) / 1000)
 
@@ -229,13 +248,13 @@ for (const page of await recordingPages(ROOT)) {
   // the whole thing twice. The page keeps a one-line header; the words live beside the recording
   // as .transcript.json (what the panel reads), .txt (grep and Obsidian) and .srt/.vtt.
   const mins = Math.round(segments.at(-1).end / 60)
-  await writeHeader(page, rel, [`_Transcribed · ${paras.length} paragraphs · ${mins} min · ${ENGINE}${MODEL ? ' ' + MODEL.split('/').pop() : ''}, ${took}s._`,
+  await writeHeader(page, rel, [`_Transcribed · ${paras.length} paragraphs · ${mins} min · ${LABEL}${MODEL ? ' ' + MODEL.split('/').pop() : ''}, ${took}s._`,
     `_The transcript is under the player; the text is also in \`${txtRel}\`._`])
 
   // The normalised transcript the player panel reads, and a plain-text copy so ripgrep and Obsidian
   // can still find a phrase across every lecture.
   await fs.writeFile(path.join(home, stem + '.transcript.json'),
-    JSON.stringify({ engine: ENGINE, model: MODEL, minutes: mins, seconds: took, paragraphs: paras }, null, 2) + '\n')
+    JSON.stringify({ engine: LABEL, model: MODEL, minutes: mins, seconds: took, paragraphs: paras }, null, 2) + '\n')
   await fs.writeFile(path.join(home, stem + '.txt'),
     paras.map(p => `[${hms(p.start)}] ${p.text}`).join('\n\n') + '\n')
 

@@ -23,14 +23,15 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { spawn, execFile } from 'node:child_process'
 import express from 'express'
-import { safeName as platformSafeName } from '../../scripts/lib/platform.mjs'
+import { safeName as platformSafeName, electronCommand } from '../../scripts/lib/platform.mjs'
+import { torontoToday } from '../../src/toronto.js'
 
 const PRINTABLE = new Set(['image', 'file', 'media', 'pdf'])
 // A page is empty when it does not exist (virtual) or when every block is blank, no element is a document
 // and no ink element carries a stroke. The same rule feeds the dry run's counts and the job's skip list.
 export const isEmptyPage = p => !p.exists || (p.blocks.every(b => !String(b.md || '').trim()) && !(p.layout?.elements || []).some(e => PRINTABLE.has(e.type) || (e.type === 'ink' && e.strokes?.length)))
 const safeName = s => platformSafeName(s)
-const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
+const today = () => torontoToday()   // the day an export is named for is Toronto's, like every other date slate writes (SPEC §20.76)
 const exists = p => fss.existsSync(p)
 // The pages of one PDF, for the dialog's "N pages" when nothing was merged, by the pdf.js the server reads PDFs with.
 const pageCount = async file => {
@@ -44,7 +45,8 @@ const pageCount = async file => {
 export function register(app, ctx) {
   const { store, ROOT, HttpError, wrap, repo, PORT, env } = ctx
   const MERGE = path.join(repo, 'scripts', 'merge-pdf.py')
-  const ELECTRON = [path.join(repo, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron'), path.join(repo, 'node_modules/.bin/electron')].find(exists) || null
+  // macOS's bundle, Linux's binary (the server, SPEC §20.89), then npm's shim
+  const ELECTRON = [path.join(repo, 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron'), path.join(repo, 'node_modules/electron/dist/electron'), path.join(repo, 'node_modules/.bin/electron')].find(exists) || null
   const DIST = process.env.SLATE_DIST ? path.resolve(process.env.SLATE_DIST) : null
   // An alternative client build (tests, a dev build elsewhere): mounted here, before index.js's dist/ mount, so
   // the printer sees it at the server's own origin. Never used when SLATE_DIST is unset.
@@ -172,7 +174,10 @@ export function register(app, ctx) {
     }
     // Plain Node: a second Electron, invoked directly, as a real Electron (not as Node).
     const penv = { ...env }; delete penv.ELECTRON_RUN_AS_NODE
-    child = spawn(ELECTRON, [path.join(repo, 'scripts', 'print-pages.cjs'), path.join(tmp, 'manifest.json')], { cwd: repo, env: penv, stdio: ['ignore', 'pipe', 'pipe'] })
+    let launch
+    try { launch = electronCommand(ELECTRON, [path.join(repo, 'scripts', 'print-pages.cjs'), path.join(tmp, 'manifest.json')], { env: penv }) }
+    catch (e) { finish(false, 'The printer could not start: ' + e.message); fs.rm(tmp, { recursive: true, force: true }).catch(() => { }); return }
+    child = spawn(launch.cmd, launch.args, { cwd: repo, env: penv, stdio: ['ignore', 'pipe', 'pipe'] })
     let buf = ''
     child.stdout.on('data', d => { buf += d; let i; while ((i = buf.indexOf('\n')) >= 0) { const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1); if (line) onLine(line) } })
     child.stderr.on('data', () => { })

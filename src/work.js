@@ -9,9 +9,10 @@ export const tickHandle = r => (r.type === 'mine' && r.raw ? { raw: r.raw } : r.
 // Planned is the block's length, or the number given; with neither the server takes the row's own minutes (his, else
 // Claude's, else the usual, calibrated) — the kind's default here was not the row's. What the session teaches is
 // measured on the server against the row's estimate, never against this.
+// A block that is a piece of its task (SPEC §20.122) carries no tick: *Done* on it is the piece's, never the task's.
 export async function startWork(row, { block = null, planned = null } = {}) {
   const minutes = block?.minutes ?? planned ?? null
-  const r = await api.work({ op: 'start', rowId: row.id, title: row.title, courseKey: row.courseKey || null, course: row.course || null, kind: kindOfRow(row), planned: minutes, blockId: block?.id || null, tick: tickHandle(row) })
+  const r = await api.work({ op: 'start', rowId: row.id, title: row.title, courseKey: row.courseKey || null, course: row.course || null, kind: kindOfRow(row), planned: minutes, blockId: block?.id || null, tick: block?.piece ? null : tickHandle(row), piece: !!block?.piece })
   window.dispatchEvent(new Event('slate:work'))
   return r.running
 }

@@ -29,12 +29,12 @@ export const activeMinutes = (s, now = Date.now()) => Math.round((s?.segments ||
 // What a session is measured against (learn): `base`, the row's minutes before any calibration (null: nothing to measure
 // against), or `student`, his own number. Neither given (an older session, a direct caller): its planned minutes, as before.
 const measured = (base, student) => (student ? { student: true } : base !== undefined ? { base: Number.isFinite(base) && base > 0 ? base : null } : {})
-export async function startWork(root, { rowId, title, courseKey = null, course = null, kind = null, planned = null, blockId = null, tick = null, base = undefined, student = false }) {
+export async function startWork(root, { rowId, title, courseKey = null, course = null, kind = null, planned = null, blockId = null, tick = null, base = undefined, student = false, piece = false }) {
   if (!rowId || !title) throw new Error('start: rowId and title')
   const log = await readLog(root)
   if (log.running && log.running.rowId !== rowId) throw new Error(`already working on "${log.running.title}" — stop it first`)
   if (log.running) return log.running
-  log.running = { id: 'w-' + newId(), rowId, title, courseKey, course, kind, planned: Number.isFinite(planned) ? planned : null, ...measured(base, student), blockId, tick: tick && typeof tick === 'object' ? tick : null, startedAt: stamp(), paused: false, segments: [{ from: stamp(), to: null }] }
+  log.running = { id: 'w-' + newId(), rowId, title, courseKey, course, kind, planned: Number.isFinite(planned) ? planned : null, ...measured(base, student), blockId, tick: tick && typeof tick === 'object' && !piece ? tick : null, ...(piece ? { piece: true } : {}), startedAt: stamp(), paused: false, segments: [{ from: stamp(), to: null }] }
   await writeLog(root, log)
   return log.running
 }
@@ -55,7 +55,8 @@ export async function resumeWork(root) {
   return log.running
 }
 // stop → the session written, with what it taught the calibration; `done` says whether the thing is finished (the
-// caller ticks the task — this file never touches a page).
+// caller ticks the task — this file never touches a page). On a piece (SPEC §20.122) *Done* is the piece's: the session is
+// unfinished work on the task, teaching nothing, and `pieceDone` tells the caller to mark the block.
 export async function stopWork(root, { done = true, minutes = null } = {}) {
   const log = await readLog(root)
   if (!log.running) throw new Error('nothing is running')
@@ -63,7 +64,8 @@ export async function stopWork(root, { done = true, minutes = null } = {}) {
   const seg = r.segments[r.segments.length - 1]
   if (seg && !seg.to) seg.to = stamp()
   const actual = Number.isFinite(minutes) && minutes >= 0 ? Math.round(minutes) : activeMinutes(r)
-  const session = { id: r.id, rowId: r.rowId, title: r.title, courseKey: r.courseKey, course: r.course, kind: r.kind, blockId: r.blockId, date: String(r.startedAt).slice(0, 10), start: r.startedAt, end: stamp(), minutes: actual, planned: r.planned, ...measured(r.base, r.student), done: !!done, source: 'timer' }
+  const finished = !!done && !r.piece, before = finished ? workedOf(log)[r.rowId] || 0 : 0
+  const session = { id: r.id, rowId: r.rowId, title: r.title, courseKey: r.courseKey, course: r.course, kind: r.kind, blockId: r.blockId, date: String(r.startedAt).slice(0, 10), start: r.startedAt, end: stamp(), minutes: actual, planned: r.planned, ...measured(r.base, r.student), done: finished, source: 'timer', ...(before ? { before } : {}), ...(r.piece ? { piece: true, pieceDone: !!done } : {}) }
   log.sessions.push(session); log.running = null
   learn(log, session)
   await writeLog(root, log)
@@ -75,12 +77,40 @@ export async function askedWork(root, { rowId, title, courseKey = null, course =
   if (!rowId || !title) throw new Error('asked: rowId and title')
   if (!Number.isFinite(minutes) || minutes < 0) throw new Error('asked: minutes')
   const log = await readLog(root)
-  const session = { id: 'w-' + newId(), rowId, title, courseKey, course, kind, blockId: null, date: date || todayIso(), start: null, end: stamp(), minutes: Math.round(minutes), planned: Number.isFinite(planned) ? planned : null, ...measured(base, student), done: !!done, source: 'asked' }
+  const before = done ? workedOf(log)[rowId] || 0 : 0
+  const session = { id: 'w-' + newId(), rowId, title, courseKey, course, kind, blockId: null, date: date || todayIso(), start: null, end: stamp(), minutes: Math.round(minutes), planned: Number.isFinite(planned) ? planned : null, ...measured(base, student), done: !!done, source: 'asked', ...(before ? { before } : {}) }
   log.sessions.push(session)
   learn(log, session)
   await writeLog(root, log)
   return session
 }
+// A piece ticked on the day (SPEC §20.122): its minutes are unfinished work on the task — the row takes what is left —
+// and teach nothing. One session per block: ticked again it is replaced, unticked (`done: false`) it is gone. What the
+// timer already holds of the block (a *Not yet* started from it) is not counted twice.
+export async function pieceWork(root, { rowId, title, courseKey = null, course = null, kind = null, blockId, minutes, date = null, done = true }) {
+  if (!rowId || !blockId) throw new Error('piece: rowId and blockId')
+  const log = await readLog(root)
+  log.sessions = log.sessions.filter(s => !(s.source === 'piece' && s.blockId === blockId))
+  let session = null
+  if (done) {
+    if (!Number.isFinite(minutes) || minutes <= 0) throw new Error('piece: minutes')
+    const timed = log.sessions.filter(s => s.blockId === blockId && s.done === false).reduce((n, s) => n + (Number(s.minutes) || 0), 0)
+    const m = Math.max(0, Math.round(minutes) - timed)
+    if (m) { session = { id: 'w-' + newId(), rowId, title: title || rowId, courseKey, course, kind, blockId, date: date || todayIso(), start: null, end: stamp(), minutes: m, planned: Math.round(minutes), done: false, source: 'piece' }; log.sessions.push(session) }
+  }
+  await writeLog(root, log)
+  return session
+}
+// What the log holds unfinished — pieces ticked, the timer's *Not yet* — as { rowId: minutes } (SPEC §20.122), and the same
+// by the day block it was done in, so a piece can tell its own minutes from the rest of its task's.
+const unfinishedBy = key => log => {
+  const out = {}
+  for (const s of log?.sessions || []) if (s?.[key] && s.done === false && Number(s.minutes) > 0) out[s[key]] = (out[s[key]] || 0) + Number(s.minutes)
+  return out
+}
+export const workedOf = unfinishedBy('rowId')
+export const blockWorkedOf = unfinishedBy('blockId')
+
 // ---- what the sessions teach -----------------------------------------------------------------------------------------
 // A ratio of actual to estimated, per course and kind and per kind alone. The first three sessions weigh the same (a
 // running mean), then each new one moves it a third of the way, so a bad guess in week one does not weigh forever; the
@@ -91,10 +121,13 @@ export async function askedWork(root, { rowId, title, courseKey = null, course =
 // the sessions each course gave it (`courses`): the day applies it to a course with no ratio of its own only once it
 // holds more than one course's sessions (src/dayplan.js ratioOf), and applies no ratio before three sessions.
 const CLAMP = r => Math.min(4, Math.max(0.25, r))
+// A task finished in pieces (SPEC §20.122) is measured whole: the session that finishes it carries what was worked before
+// it (`before`), and the ratio is all of it against the estimate.
 export function learn(log, s) {
   const est = s.student ? null : s.base !== undefined ? s.base : s.planned
-  if (!s.done || !Number.isFinite(est) || est <= 0 || !Number.isFinite(s.minutes) || s.minutes <= 0) return
-  const ratio = CLAMP(s.minutes / est)
+  const actual = (Number(s.minutes) || 0) + (Number(s.before) || 0)
+  if (!s.done || !Number.isFinite(est) || est <= 0 || !Number.isFinite(s.minutes) || actual <= 0) return
+  const ratio = CLAMP(actual / est)
   for (const key of [s.courseKey && s.kind ? `${s.courseKey}|${s.kind}` : null, s.kind || null].filter(Boolean)) {
     const c = log.calibration[key] || { ratio: 1, n: 0 }
     const a = 1 / Math.min(3, c.n + 1)

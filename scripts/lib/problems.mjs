@@ -6,6 +6,7 @@ import fsSync from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { COURSES, TERMS, WEEK_PAGES, weeks, weekFor, localStamp, short, todayIso } from './terms.mjs'
+import { stampFor } from '../../src/toronto.js'
 import { SYLLABUS } from './syllabus.mjs'
 import { shortBookName } from './textbook.mjs'
 import { parsePage, joinPage, newId } from '../../server/format.js'
@@ -38,8 +39,12 @@ export async function writeAtomic(file, text) {
 }
 
 // The textbook as the header names it: "Wackerly … (WMS) · WebAssign" → "WMS"; "Williamson, Macroeconomics, 7th Canadian ed." as is.
+// A course that reads several books ("Author, Title" segments, like FCS298's three graphic novels) gets none: the first one
+// is not every week's book, and the header named it on every page (SPEC §20.90). '' → the header leaves the book out.
 export function textbookShort(courseKey) {
-  const t = String(COURSES[courseKey]?.textbook || '').split(' · ')[0].trim()
+  const segs = String(COURSES[courseKey]?.textbook || '').split(' · ').map(s => s.trim()).filter(Boolean)
+  if (segs.filter(s => s.includes(',')).length > 1) return ''
+  const t = segs[0] || ''
   const abbr = /\(([A-Z]{2,6})\)/.exec(t)
   return abbr ? abbr[1] : t
 }
@@ -47,7 +52,22 @@ export function textbookShort(courseKey) {
 // ---- WebAssign calendar (feature 6) ---------------------------------------------------------------------------
 export const webassignConfig = courseKey => SYLLABUS[courseKey]?.webassign || null
 // Every syllabus week with a non-empty `problems` is a set: posts = Monday + postsDay, due = posts + dueDays at dueTime.
-// → [{ set, n, week, weekDir, monday, posts, due, dueAt, topic, page, confirmed }]
+// A week may date its own set instead (SPEC §20.103): `posts` and `due` as 'YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM', Toronto's
+// wall clock, each used in place of the rule. A `due` without a time takes the rule's dueTime; a `posts` alone moves the
+// due with it (posts + dueDays). A set with its own `due` is the professor's date, so it is confirmed whatever the
+// course's switch says. A value of another shape is ignored and the rule stands (courses-schema.mjs names it).
+// → [{ set, n, week, weekDir, monday, posts, due, dueTime, dueAt, topic, page, confirmed }]
+// The topic a set's title carries (SPEC §20.112): the week's own, without the trailing " · " segments from the first one
+// that names an assessment held that week (" · Test 2 (20%) Tue 8 Dec", " · Midterm 3 · tutorial slot"), which belong to
+// the week, not the set. Courses are data: any course's week title, any of the words an outline uses. A topic whose first
+// segment is the test itself is left as it is; an empty one is null.
+export const ASSESSMENT_SEGMENT = /^(?:(?:term|in[- ]class|online|make-?up)\s+)?(?:test|midterm|exam|final|quiz)\b/i
+export function setTopic(topic) {
+  const parts = String(topic || '').split(' · ').map(s => s.trim())
+  const cut = parts.findIndex((p, i) => i > 0 && ASSESSMENT_SEGMENT.test(p))
+  return (cut > 0 ? parts.slice(0, cut) : parts).filter(Boolean).join(' · ') || null
+}
+const ownDate = v => { const m = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}))?$/.exec(String(v ?? '').trim()); return m ? { date: m[1], time: m[2] || null } : null }
 export function webassignSets(courseKey) {
   const cfg = webassignConfig(courseKey), syl = SYLLABUS[courseKey]?.weeks, info = COURSES[courseKey]
   if (!cfg || !syl || !info) return []
@@ -55,9 +75,11 @@ export function webassignSets(courseKey) {
   for (const [n, wk] of Object.entries(syl)) {
     const set = String(wk.problems || '').trim(); if (!set) continue
     const w = wks[Number(n) - 1]; if (!w) continue
-    const posts = addDays(w.monday, cfg.postsDay ?? 4), due = addDays(posts, cfg.dueDays ?? 7)
-    const dueAt = localStamp(new Date(`${due}T${cfg.dueTime || '23:59'}:00`))
-    out.push({ set, n: w.n, week: w.label, weekDir: w.dir, monday: w.monday, posts, due, dueAt, topic: wk.topic || null, page: pageRel(courseKey, w), confirmed: !!cfg.confirmed })
+    const ownPosts = ownDate(wk.posts), ownDue = ownDate(wk.due)
+    const posts = ownPosts?.date || addDays(w.monday, cfg.postsDay ?? 4), due = ownDue?.date || addDays(posts, cfg.dueDays ?? 7)
+    const dueTime = ownDue?.time || cfg.dueTime || '23:59'
+    const dueAt = stampFor(due, dueTime)   // the syllabus's 23:59 is Toronto's, not the Mac's (SPEC §20.76)
+    out.push({ set, n: w.n, week: w.label, weekDir: w.dir, monday: w.monday, posts, due, dueTime, dueAt, topic: setTopic(wk.topic), page: pageRel(courseKey, w), confirmed: !!cfg.confirmed || !!ownDue })
   }
   return out
 }
@@ -85,25 +107,33 @@ export async function tickedPlanLines(courseKey, root) {
   }
   return out
 }
+// set → done: its row is ticked on its Problems page, or a ticked task on any Plan page names it (SPEC §20.69). The one
+// test for "this set is still to do", shared by webassignDeadlines and problems.mjs's webassignDue (SPEC §20.115).
+export async function webassignDone(courseKey, root, rows = null) {
+  rows ||= await webassignRows(courseKey, root)
+  const ticked = await tickedPlanLines(courseKey, root)
+  return set => !!rows.get(set)?.attempted || ticked.some(l => mentions(l, set))
+}
 // hub.deadlines rows for the sets that are live today: from the Monday of the set's week until its due date, gone the
 // moment its row is ticked — on the Problems page, or a task naming the set on any Plan page. Quercus wins when it lists
 // the same set (quercus-sync checks that before pushing these).
 // Until `syllabus.webassign.confirmed`, the row carries the week and no time (`dueTime: null`, `confirmed: false`);
-// `due` keeps a local end-of-day stamp so the rows sort and count days like the Quercus ones.
+// `due` keeps a local end-of-day stamp so the rows sort and count days like the Quercus ones. A set its week dates
+// itself (`due`, SPEC §20.103) is confirmed on its own: titled by topic, with its time.
 export async function webassignDeadlines(courseKey, root, today = todayIso()) {
   const info = COURSES[courseKey], cfg = webassignConfig(courseKey)
   if (!info || !cfg) return []
   const rows = await webassignRows(courseKey, root)
-  const ticked = await tickedPlanLines(courseKey, root)
+  const done = await webassignDone(courseKey, root, rows)
   const out = []
   for (const s of webassignSets(courseKey)) {
     if (!(s.monday <= today && today <= s.due)) continue
     const r = rows.get(s.set)
-    if (r?.attempted || ticked.some(l => mentions(l, s.set))) continue
+    if (done(s.set)) continue
     out.push({
       course: info.code, courseKey, set: s.set, week: s.week, page: s.page,
       title: s.confirmed ? `WebAssign ${s.set}${s.topic ? ' · ' + s.topic : ''}` : `WebAssign ${s.set} · week of ${short(dayOf(s.monday))} · date unconfirmed`,
-      due: s.dueAt, dueDate: s.due, dueTime: s.confirmed ? (cfg.dueTime || '23:59') : null, confirmed: s.confirmed, posts: s.posts,
+      due: s.dueAt, dueDate: s.due, dueTime: s.confirmed ? s.dueTime : null, confirmed: s.confirmed, posts: s.posts,
       points: null, url: cfg.url || null, submitted: false, score: r?.score ? (100 * r.score.got) / r.score.of : null, gradedAt: null,
       daysLeft: daysTo(s.due, today), source: 'syllabus',
     })
@@ -111,7 +141,8 @@ export async function webassignDeadlines(courseKey, root, today = todayIso()) {
   return out
 }
 // The page-typed scores as the grade model wants them: avg = mean of 100·got/of over scored sets (null when none).
-// banked = bonus × Σ pct / count (what is already earned, in grade points); onPace = bonus × avg (what src/grade.js projects).
+// share = Σ pct / count: the part of the year's WebAssign total already earned, a set not yet done counting nothing. It is
+// what the mark counts (SPEC §20.126). banked = bonus × share, in grade points; onPace = bonus × avg, if the rest goes the same.
 export async function webassignScores(courseKey, root) {
   const info = COURSES[courseKey], cfg = webassignConfig(courseKey)
   if (!info || !cfg) return null
@@ -122,7 +153,17 @@ export async function webassignScores(courseKey, root) {
   const pcts = scored.map(s => (100 * s.score.got) / s.score.of)
   const sum = pcts.reduce((a, b) => a + b, 0), count = sets.length
   const avg = pcts.length ? sum / pcts.length : null
-  return { count, listed: sets.filter(s => s.listed).length, scored: scored.length, sum, avg, bonus, banked: count ? (bonus * sum) / count : 0, onPace: avg == null ? null : bonus * avg, url: cfg.url || null, confirmed: !!cfg.confirmed, sets }
+  return { count, listed: sets.filter(s => s.listed).length, scored: scored.length, sum, avg, share: count ? sum / count : 0, bonus, banked: count ? (bonus * sum) / count : 0, onPace: avg == null ? null : bonus * avg, url: cfg.url || null, confirmed: !!cfg.confirmed, sets }
+}
+// A hub course with its WebAssign share read off the Problems rows as they stand now (SPEC §20.126), so a score typed on a
+// row moves the mark at once and not at the next check. Quercus's own column, if the instructor ever posts one, wins: only
+// a share that came from the rows (`rows: true`) is read again. Called before applyMarks, wherever a standing is served.
+export async function withRowScores(c, root) {
+  if (!c?.grading?.components?.some(x => x.key === 'webassign')) return c
+  const base = c.quercusScores ?? c.scores ?? {}
+  if (base.webassign && !base.webassign.rows) return c
+  const wa = await webassignScores(c.key, root), { webassign, ...rest } = base
+  return { ...c, quercusScores: wa?.avg == null ? rest : { ...rest, webassign: { avg: wa.share, rows: true } } }
 }
 
 // ---- sources (feature 4) ---------------------------------------------------------------------------------------
@@ -248,7 +289,8 @@ export async function assignedFor(courseKey, root) {
 // The header block: title, the meta line, the reading line, the score-syntax line (WebAssign weeks).
 export const NOTE_LINE = '_Tick the set once attempted, its reviewed line after the tutorial; type the mark at the end of its row as · 17/20._'
 export function buildHeader(courseKey, week, plan) {
-  const parts = [`# ${plan.topic || 'Tutorial problems'}`, `_${week.label} · ${plan.sourceLabel || 'from announcements'} · ${textbookShort(courseKey)}_`]
+  const book = textbookShort(courseKey)
+  const parts = [`# ${plan.topic || 'Tutorial problems'}`, `_${week.label} · ${plan.sourceLabel || 'from announcements'}${book ? ` · ${book}` : ''}_`]
   if (plan.readLine) parts.push(plan.readLine)
   if (plan.noteLine) parts.push(plan.noteLine)
   return parts.join('\n\n')

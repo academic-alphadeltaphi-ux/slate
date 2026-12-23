@@ -10,10 +10,12 @@ import { labelText, setSays } from '../problems.js'
 import { startNote, startNewNote, noteTitle, shortWeek } from '../notes.js'
 import { useDialog } from './Dialog.jsx'
 import { THIS as ED } from '../edition.js'
-import { rowsFor } from '../todo.js'
+import { rowsFor, onPage } from '../todo.js'
+import { useTicked, tickAny } from './Tick.jsx'
 import { addDays } from '../plan.js'
 import { usePlan, toggleTask, todayIso, nowHM } from './plan/PlanBits.jsx'
-import { useMyTasks, toggleMyTask } from './MyTasks.jsx'
+import { useMyTasks } from './MyTasks.jsx'
+import { hm } from './StudyTime.jsx'
 import '../styles/screens.css'
 import '../styles/todo.css'
 import '../styles/week.css'
@@ -71,6 +73,14 @@ export default function WeekScreen({ path, initialTab = null, onOpen, onOpenTitl
   const seq = useRef(0), key = path.split('/')[0]
   const load = () => { const n = ++seq.current; return api.week(path).then(x => { if (n === seq.current) { setD(x); setError(null) } }).catch(e => { if (n === seq.current) setError(e.message) }) }
   useEffect(() => { setD(null); setNote(null); load() }, [path])
+  // How long he studied for this course's week, from his Latent sessions (SPEC §20.81): one line under the topic.
+  const [studied, setStudied] = useState(null)
+  useEffect(() => {
+    if (ED.studyTime === false) return
+    let alive = true
+    api.studyTime().then(x => { if (alive) setStudied(x) }).catch(() => { })
+    return () => { alive = false }
+  }, [path])
   // The weeks of the term with what each holds, for the row of cells over the page (SPEC §20.63) — the same Track the
   // course page draws, instead of a row of numbers that said nothing about the weeks.
   const [termData, setTermData] = useState(null)
@@ -93,23 +103,31 @@ export default function WeekScreen({ path, initialTab = null, onOpen, onOpenTitl
   const today = todayIso(), now = nowHM()
   // His own tasks for this course, dated in this week (SPEC §23: a task he adds on Today's work shows on its week too).
   const mine = useMyTasks((hub?.courses || []).map(c => c.code))
+  const ticked = useTicked()
   const weekRows = useMemo(() => {
     const w = d?.week
     if (!plan || !w?.monday) return []
     const sunday = addDays(w.monday, 6)
-    const rows = rowsFor({ plan, hub, tests: plan.tests || [], today, now, courseKey: key, ctxFor: () => ({ ...ctx, titles }), mine: mine.tasks, courses: hub?.courses || [], past: 'all' })
+    const rows = rowsFor({ plan, hub, tests: plan.tests || [], today, now, courseKey: key, ctxFor: () => ({ ...ctx, titles }), mine: mine.tasks, courses: hub?.courses || [], past: 'all', ticked })
     return rows.filter(r => (r.type === 'prep' || r.type === 'in-class' ? r.meeting?.week?.n === w.n : r.type === 'week' ? r.week?.n === w.n : r.by >= w.monday && r.by <= sunday))
-  }, [plan, hub, ctx, titles, d?.week?.monday, key, today, mine.tasks])
+  }, [plan, hub, ctx, titles, d?.week?.monday, key, today, mine.tasks, ticked])
+  // Every row ticks where it lives (SPEC §20.74): a box on a Plan page there, your own task on its page, the rest in
+  // Hub/_ticked.json — a hand-in done off Quercus, a test sat, a task whose Plan page is not written yet.
   const tickRow = async r => {
-    if (r.type === 'mine') { try { await toggleMyTask(r.raw); mine.reload() } catch (e) { setNote(`Could not tick that: ${e.message}`) } return }
-    if (!(r.type === 'prep' || r.type === 'week')) return
-    try {
-      if (!(await toggleTask(r.meeting, r.task))) return
-      const flip = list => list.map(y => (y.key === r.task.key ? { ...y, done: !y.done } : y))
-      patch(p => p ? { ...p, meetings: p.meetings.map(x => x.id !== r.meeting.id ? x : { ...x, before: flip(x.before), tasks: x.tasks ? { done: x.tasks.done + (r.task.done ? -1 : 1), total: x.tasks.total + (r.task.stale ? (r.task.done ? -1 : 1) : 0) } : x.tasks }),
-        weeks: (p.weeks || []).map(x => x.id !== r.meeting.id ? x : { ...x, work: flip(x.work) }) } : p)
-      refresh()
-    } catch (e) { setNote(`Could not tick that: ${e.message}`) }
+    if (onPage(r)) {
+      try {
+        if (await toggleTask(r.meeting, r.task)) {
+          const flip = list => list.map(y => (y.key === r.task.key ? { ...y, done: !y.done } : y))
+          patch(p => p ? { ...p, meetings: p.meetings.map(x => x.id !== r.meeting.id ? x : { ...x, before: flip(x.before), tasks: x.tasks ? { done: x.tasks.done + (r.task.done ? -1 : 1), total: x.tasks.total + (r.task.stale ? (r.task.done ? -1 : 1) : 0) } : x.tasks }),
+            weeks: (p.weeks || []).map(x => x.id !== r.meeting.id ? x : { ...x, work: flip(x.work) }) } : p)
+          refresh()
+          return
+        }
+      } catch { }
+    }
+    const ok = await tickAny(r)
+    if (r.type === 'mine') mine.reload()
+    if (!ok) setNote('Could not tick that — try again in a moment.')
   }
   useEffect(() => {
     let t = null
@@ -288,6 +306,15 @@ export default function WeekScreen({ path, initialTab = null, onOpen, onOpenTitl
           <h1 className="home-title">{shortWeek(w.label)}<span className="wk-span">{w.span}</span></h1>
           {/* What the outline calls this week — for an online course, which module it is (SPEC §20.52). */}
           {w.topic && <p className="wk-topic">{w.topic}</p>}
+          {(() => {
+            // a session over a range of weeks ("week 2-3") gives each of them an even share
+            const span = s => (s.weekTo > s.week ? s.weekTo - s.week + 1 : 1)
+            const ss = (studied?.sessions || []).filter(s => s.courseKey === key && s.week && s.week <= w.n && w.n <= (s.weekTo || s.week))
+            if (!ss.length) return null
+            const sum = ss.reduce((a, s) => a + s.latentS / span(s), 0)
+            return <p className="wk-studied" title={ss.map(s => `${s.start.slice(5, 10)} ${s.start.slice(11, 16)} · ${hm(s.latentS)}${s.caption ? ` · “${s.caption}”` : ''}`).join('\n')}>
+              <Icon.bookOpen width="14" height="14" />Studied <b>{hm(sum)}</b> in {ss.length} {ss.length === 1 ? 'session' : 'sessions'}, by Latent</p>
+          })()}
           {w.n && (
             <div className="wk-review">
               {(d.review?.topics || []).map(t => (
@@ -395,7 +422,7 @@ function WeekTodo({ rows, ready, past, onToggle, onOpen, here = null }) {
   const counted = rows.filter(r => r.type !== 'sit')
   const done = counted.filter(r => r.done), missed = rows.filter(r => r.overdue)
   const go = a => { if (!a) return; if (a.url) window.open(a.url, '_blank', 'noopener'); else onOpen(a.path) }
-  const tickable = r => r.type === 'prep' || r.type === 'week' || r.type === 'mine'
+  const tickable = r => !!r.canTick   // every row (SPEC §20.74)
   return (
     <section className="card wk-todo">
       <header className="wk-shelf-head">
